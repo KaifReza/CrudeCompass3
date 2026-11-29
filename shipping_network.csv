@@ -1,0 +1,8 @@
+source,destination,distance,time,risk,transportCost
+Mumbai,Chennai,200,10,2,1200
+Mumbai,Chennai,250,8,1,900
+Mumbai,Kolkata,500,8,1,1500
+Kolkata,Singapore,250,12,1,1000
+Chennai,Singapore,400,20,3,2500
+Singapore,Dubai,600,15,2,1800
+Dubai,Rotterdam,300,10,2,1100
