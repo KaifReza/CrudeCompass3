@@ -253,3 +253,4 @@ def csv_to_sqlite_table(csv_path: str = "waypoint_weather.csv",db_path: str = "s
 if __name__ == "__main__":
     append_weather_to_csv(route_id=91)
     csv_to_sqlite_table()
+ 
