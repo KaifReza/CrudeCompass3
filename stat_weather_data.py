@@ -5,11 +5,15 @@ from datetime import datetime, timedelta, timezone
 import csv
 import os
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 
+db_path=Path(__file__).resolve().parent/"sample.db"
+table_name="waypoint_weather"
+csv_path="waypoint_weather.csv"
 
 
-def get_waypoints_data(db_path: str, route_id: int, max_speed: float=28, min_speed: float=10) -> list[tuple]: #returns list of tuples (point_id,lat,lon,min_time,max_time)
+def get_waypoints_data(route_id: int,db_path: str=db_path,  max_speed: float=28, min_speed: float=10) -> list[tuple]: #returns list of tuples (point_id,lat,lon,min_time,max_time)
     """Queries the waypoints table and returns a list of formatted tuples."""
     conn = sqlite3.connect(db_path)
     cursor = conn.cursor()
@@ -31,7 +35,7 @@ def get_waypoints_data(db_path: str, route_id: int, max_speed: float=28, min_spe
     ]
 
 
-def fetch_weather(route_id: int,db_path: str="sample.db",max_speed: float=28,min_speed: float=10,current_time: datetime | None = None,batch_size: int = 50,) -> list[tuple[int, list[dict]]]:
+def fetch_weather(route_id: int,db_path: str=db_path,max_speed: float=28,min_speed: float=10,current_time: datetime | None = None,batch_size: int = 50,) -> list[tuple[int, list[dict]]]:
     """
     Fetches marine parameters and visibility for all waypoints on a route
     using Open-Meteo's multi-coordinate batch API and connection pooling.
@@ -42,7 +46,7 @@ def fetch_weather(route_id: int,db_path: str="sample.db",max_speed: float=28,min
         current_time = current_time.replace(tzinfo=timezone.utc)
 
     max_forecast_dt = current_time + timedelta(days=8)
-    waypoints = get_waypoints_data(db_path, route_id, max_speed, min_speed)
+    waypoints = get_waypoints_data( route_id,db_path, max_speed, min_speed)
     weather_results: list[tuple[int, list[dict]]] = []
 
     # Filter out waypoints whose earliest arrival exceeds the 16-day forecast limit
@@ -181,7 +185,7 @@ def fetch_weather(route_id: int,db_path: str="sample.db",max_speed: float=28,min
     return weather_results
 
  
-def append_weather_to_csv(route_id:int,csv_path: str = "waypoint_weather.csv",) -> int:
+def append_weather_to_csv(route_id:int,csv_path: str = csv_path,) -> int:
     """
     Appends the return object of fetch_weather() into a CSV file with columns:
     point_id, timestamp, wave_height, wave_period, ocean_current_speed,
@@ -228,7 +232,7 @@ def append_weather_to_csv(route_id:int,csv_path: str = "waypoint_weather.csv",) 
     print(rows_written)
 
 
-def csv_to_sqlite_table(csv_path: str = "waypoint_weather.csv",db_path: str = "sample.db",table_name: str = "waypoint_weather",) -> int:
+def csv_to_sqlite_table(csv_path: str = csv_path,db_path: str = db_path,table_name: str = table_name,) -> int:
     """
     Reads `csv_path` and atomically overwrites `table_name` inside `db_path`.
     Returns the number of rows written.
