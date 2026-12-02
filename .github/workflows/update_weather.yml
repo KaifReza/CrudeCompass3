@@ -2,7 +2,7 @@ name: Update Sample SQLite Weather Table
 
 on:
   schedule:
-    # Runs at minute 0 of every 3rd hour (00:00, 03:00, 06:00... UTC)
+     # Runs at minute 0 of every 3rd hour (00:00, 03:00, 06:00... UTC)
     - cron: '0 */3 * * *'
   workflow_dispatch: # Adds a manual "Run workflow" button on GitHub
 
