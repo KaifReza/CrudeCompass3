@@ -26,13 +26,13 @@ jobs:
         run: |
           pip install requests pandas
 
-      - name: Fetch latest weather into SQLite table
+      - name: Fetch latest weather into csv and SQLite table
         run: |
           python stat_weather_data.py
 
-      - name: Commit and push updated SQLite database
+      - name: Commit and push updated SQLite database and csv
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add sample.db
-          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: update waypoint_weather table" && git push)
+          git add sample.db waypoint_weather.csv
+          git diff --quiet && git diff --staged --quiet || (git commit -m "chore: update waypoint_weather table and csv" && git push)
