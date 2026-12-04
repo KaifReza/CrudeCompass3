@@ -6,6 +6,23 @@ import csv
 import os
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
+def create_retry_session(retries=4, backoff_factor=2.0):
+    session = requests.Session()
+    retry = Retry(
+        total=retries,
+        read=retries,
+        connect=retries,
+        backoff_factor=backoff_factor,  # waits 2s, 4s, 8s, 16s between retries
+        status_forcelist=(429, 500, 502, 503, 504),
+        allowed_methods=["GET"],
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    session.mount("https://", adapter)
+    session.mount("http://", adapter)
+    return session
 
 
 db_path=Path(__file__).resolve().parent/"sample.db"
@@ -60,7 +77,7 @@ def fetch_weather(route_id: int,db_path: str=db_path,max_speed: float=28,min_spe
             weather_results.append((point_id, []))
 
     # Reuse TCP/TLS connections across all batch requests
-    with requests.Session() as session:
+    with create_retry_session() as session:
         for i in range(0, len(valid_waypoints), batch_size):
             chunk = valid_waypoints[i : i + batch_size]
 
@@ -102,13 +119,13 @@ def fetch_weather(route_id: int,db_path: str=db_path,max_speed: float=28,min_spe
                     session.get,
                     "https://marine-api.open-meteo.com/v1/marine",
                     params=marine_params,
-                    timeout=20,
+                    timeout=(10,45),
                 )
                 forecast_future = pool.submit(
                     session.get,
                     "https://api.open-meteo.com/v1/forecast",
                     params=forecast_params,
-                    timeout=20,
+                    timeout=(10,45),
                 )
 
                 marine_res = marine_future.result()
