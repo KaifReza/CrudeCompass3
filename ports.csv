@@ -1,0 +1,21 @@
+port_id,name,country,lat,lon
+1,mumbai,india,18.9449,72.8441
+2,visakhapatnam,india,17.7,83.3
+3,kandla,india,23.0,70.22
+4,mundra,india,22.76,69.64
+5,kochi,india,9.97,76.27
+6,kharg island,iran,29.23,50.33
+7,jask,iran,25.65,57.77
+8,basrah,iraq,30.51,47.78
+9,khor al-amaya,iraq,29.78,48.81
+10,al-fao,iraq,29.98,48.47
+11,ras tanura,saudi arabia,26.65,50.17
+12,ras al-ju'aymah,saudi arabia,26.85,50.03
+13,fujairah,uae,25.12,56.36
+14,jebel dhanna,uae,24.2,52.7
+15,es sider,libya,30.64,18.37
+16,ras lanuf,libya,30.5,18.59
+17,marsa el hariga,libya,32.08,23.98
+18,mongstad,norway,60.81,5.03
+19,sture,norway,60.61,5.03
+20,slagen,norway,59.33,10.51

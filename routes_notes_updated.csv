@@ -1,0 +1,91 @@
+route_id,name,origin_port_id,dest_port_id,route_type,distance_km,alt_of_route_id,note
+1,Kharg Island to Mumbai (base),6,1,base,2729.3,NULL,chokepoints: none
+2,Kharg Island to Visakhapatnam (base),6,2,base,5748.5,NULL,chokepoints: none
+3,Kharg Island to Kandla (base),6,3,base,2324.8,NULL,chokepoints: none
+4,Kharg Island to Mundra (base),6,4,base,2236.7,NULL,chokepoints: none
+5,Kharg Island to Kochi (base),6,5,base,3630.4,NULL,chokepoints: none
+6,Jask to Mumbai (base),7,1,base,1826.8,NULL,chokepoints: none
+7,Jask to Visakhapatnam (base),7,2,base,4846.0,NULL,chokepoints: none
+8,Jask to Kandla (base),7,3,base,1422.3,NULL,chokepoints: none
+9,Jask to Mundra (base),7,4,base,1334.2,NULL,chokepoints: none
+10,Jask to Kochi (base),7,5,base,2727.9,NULL,chokepoints: none
+11,Basrah to Mumbai (base),8,1,base,2980.8,NULL,chokepoints: none
+12,Basrah to Visakhapatnam (base),8,2,base,5999.9,NULL,chokepoints: none
+13,Basrah to Kandla (base),8,3,base,2576.3,NULL,chokepoints: none
+14,Basrah to Mundra (base),8,4,base,2488.1,NULL,chokepoints: none
+15,Basrah to Kochi (base),8,5,base,3881.8,NULL,chokepoints: none
+21,Khor al-Amaya to Mumbai (base),9,1,base,2891.4,NULL,chokepoints: none
+22,Khor al-Amaya to Visakhapatnam (base),9,2,base,5910.6,NULL,chokepoints: none
+23,Khor al-Amaya to Kandla (base),9,3,base,2486.9,NULL,chokepoints: none
+24,Khor al-Amaya to Mundra (base),9,4,base,2398.8,NULL,chokepoints: none
+25,Khor al-Amaya to Kochi (base),9,5,base,3792.5,NULL,chokepoints: none
+26,Al-Fao to Mumbai (base),10,1,base,2930.3,NULL,chokepoints: none
+27,Al-Fao to Visakhapatnam (base),10,2,base,5949.5,NULL,chokepoints: none
+28,Al-Fao to Kandla (base),10,3,base,2525.8,NULL,chokepoints: none
+29,Al-Fao to Mundra (base),10,4,base,2437.7,NULL,chokepoints: none
+30,Al-Fao to Kochi (base),10,5,base,3831.4,NULL,chokepoints: none
+31,Ras Tanura to Mumbai (base),11,1,base,2633.7,NULL,chokepoints: none
+32,Ras Tanura to Visakhapatnam (base),11,2,base,5652.9,NULL,chokepoints: none
+33,Ras Tanura to Kandla (base),11,3,base,2229.2,NULL,chokepoints: none
+34,Ras Tanura to Mundra (base),11,4,base,2141.1,NULL,chokepoints: none
+35,Ras Tanura to Kochi (base),11,5,base,3534.8,NULL,chokepoints: none
+36,Ras al-Ju'aymah to Mumbai (base),12,1,base,2605.6,NULL,chokepoints: none
+37,Ras al-Ju'aymah to Visakhapatnam (base),12,2,base,5624.8,NULL,chokepoints: none
+38,Ras al-Ju'aymah to Kandla (base),12,3,base,2201.1,NULL,chokepoints: none
+39,Ras al-Ju'aymah to Mundra (base),12,4,base,2113.0,NULL,chokepoints: none
+40,Ras al-Ju'aymah to Kochi (base),12,5,base,3506.7,NULL,chokepoints: none
+41,Jebel Dhanna to Mumbai (base),14,1,base,2369.8,NULL,chokepoints: none
+42,Jebel Dhanna to Visakhapatnam (base),14,2,base,5388.9,NULL,chokepoints: none
+43,Jebel Dhanna to Kandla (base),14,3,base,1965.3,NULL,chokepoints: none
+44,Jebel Dhanna to Mundra (base),14,4,base,1877.2,NULL,chokepoints: none
+45,Jebel Dhanna to Kochi (base),14,5,base,3270.9,NULL,chokepoints: none
+46,Fujairah to Mumbai (base),13,1,base,1907.5,NULL,chokepoints: none
+47,Fujairah to Visakhapatnam (base),13,2,base,4926.7,NULL,chokepoints: none
+48,Fujairah to Kandla (base),13,3,base,1503.0,NULL,chokepoints: none
+49,Fujairah to Mundra (base),13,4,base,1414.9,NULL,chokepoints: none
+50,Fujairah to Kochi (base),13,5,base,2808.6,NULL,chokepoints: none
+56,Es Sider to Mumbai (base),15,1,base,7104.0,NULL,chokepoints: suez canal
+57,Es Sider to Visakhapatnam (base),15,2,base,9511.8,NULL,chokepoints: suez canal
+58,Es Sider to Kandla (base),15,3,base,7166.7,NULL,chokepoints: suez canal
+59,Es Sider to Mundra (base),15,4,base,7078.6,NULL,chokepoints: suez canal
+60,Es Sider to Kochi (base),15,5,base,7483.7,NULL,chokepoints: suez canal
+61,Ras Lanuf to Mumbai (base),16,1,base,7183.9,NULL,chokepoints: suez canal
+62,Ras Lanuf to Visakhapatnam (base),16,2,base,9591.7,NULL,chokepoints: suez canal
+63,Ras Lanuf to Kandla (base),16,3,base,7246.6,NULL,chokepoints: suez canal
+64,Ras Lanuf to Mundra (base),16,4,base,7158.5,NULL,chokepoints: suez canal
+65,Ras Lanuf to Kochi (base),16,5,base,7563.6,NULL,chokepoints: suez canal
+66,Marsa el Hariga to Mumbai (base),17,1,base,6528.7,NULL,chokepoints: suez canal
+67,Marsa el Hariga to Visakhapatnam (base),17,2,base,8936.4,NULL,chokepoints: suez canal
+68,Marsa el Hariga to Kandla (base),17,3,base,6591.3,NULL,chokepoints: suez canal
+69,Marsa el Hariga to Mundra (base),17,4,base,6503.2,NULL,chokepoints: suez canal
+70,Marsa el Hariga to Kochi (base),17,5,base,6908.3,NULL,chokepoints: suez canal
+71,Mongstad to Mumbai (base),18,1,base,12350.0,NULL,chokepoints: suez canal
+72,Mongstad to Visakhapatnam (base),18,2,base,14050.0,NULL,chokepoints: suez canal
+73,Mongstad to Kandla (base),18,3,base,12150.0,NULL,chokepoints: suez canal
+74,Mongstad to Mundra (base),18,4,base,12100.0,NULL,chokepoints: suez canal
+75,Mongstad to Kochi (base),18,5,base,12650.0,NULL,chokepoints: suez canal
+76,Sture to Mumbai (base),19,1,base,12300.0,NULL,chokepoints: suez canal
+77,Sture to Visakhapatnam (base),19,2,base,14000.0,NULL,chokepoints: suez canal
+78,Sture to Kandla (base),19,3,base,12100.0,NULL,chokepoints: suez canal
+79,Sture to Mundra (base),19,4,base,12050.0,NULL,chokepoints: suez canal
+80,Sture to Kochi (base),19,5,base,12600.0,NULL,chokepoints: suez canal
+81,Slagen to Mumbai (base),20,1,base,12500.0,NULL,chokepoints: suez canal
+82,Slagen to Visakhapatnam (base),20,2,base,14200.0,NULL,chokepoints: suez canal
+83,Slagen to Kandla (base),20,3,base,12300.0,NULL,chokepoints: suez canal
+84,Slagen to Mundra (base),20,4,base,12250.0,NULL,chokepoints: suez canal
+85,Slagen to Kochi (base),20,5,base,12800.0,NULL,chokepoints: suez canal
+86,Mongstad to Mumbai (cape),18,1,cape,12751.1,71,chokepoints: none
+87,Mongstad to Visakhapatnam (cape),18,2,cape,15158.9,72,chokepoints: none
+88,Mongstad to Kandla (cape),18,3,cape,12813.8,73,chokepoints: none
+89,Mongstad to Mundra (cape),18,4,cape,12725.7,74,chokepoints: none
+90,Mongstad to Kochi (cape),18,5,cape,13130.8,75,chokepoints: none
+91,Sture to Mumbai (cape),19,1,cape,12684.2,76,chokepoints: none
+92,Sture to Visakhapatnam (cape),19,2,cape,15092.0,77,chokepoints: none
+93,Sture to Kandla (cape),19,3,cape,12746.9,78,chokepoints: none
+94,Sture to Mundra (cape),19,4,cape,12658.8,79,chokepoints: none
+95,Sture to Kochi (cape),19,5,cape,13063.9,80,chokepoints: none
+96,Slagen to Mumbai (cape),20,1,cape,12679.4,81,chokepoints: none
+97,Slagen to Visakhapatnam (cape),20,2,cape,15087.1,82,chokepoints: none
+98,Slagen to Kandla (cape),20,3,cape,12742.0,83,chokepoints: none
+99,Slagen to Mundra (cape),20,4,cape,12653.9,84,chokepoints: none
+100,Slagen to Kochi (cape),20,5,cape,13059.0,85,chokepoints: none
