@@ -264,13 +264,41 @@ def calculate_route_weather_risk(
         }
 
     # Aggregate arrival window conservatively per waypoint (worst-case conditions in window)
+
+    # Calculate steepness for each actual weather observation.
+    w_sub["wave_steepness_risk"] = w_sub.apply(
+        lambda row: score_wave_steepness(
+            float(row["wave_height_m"]),
+            float(row["wave_period_s"])
+        )
+        if pd.notna(row["wave_height_m"])
+        and pd.notna(row["wave_period_s"])
+        else 0.0,
+        axis=1
+    )
+
+        # Calculate current risk for each actual weather observation.
+    w_sub["current_risk"] = w_sub.apply(
+        lambda row: score_ocean_current(
+            float(row["ocean_current_speed_kmph"]),
+            float(row["ocean_current_direction_deg"])
+            if pd.notna(row["ocean_current_direction_deg"]) else None,
+            bearings_by_point.get(int(row["point_id"]))
+        )
+        if pd.notna(row["ocean_current_speed_kmph"])
+        else 0.0,
+        axis=1
+    )
+
+    # Aggregate weather data per waypoint.
     wp_agg = w_sub.groupby("point_id", as_index=False).agg(
         wave_height_m=("wave_height_m", "max"),
-        wave_period_s=("wave_period_s", "min"),
+        wave_steepness_risk=("wave_steepness_risk", "max"),
+        current_risk=("current_risk", "max"),
         ocean_current_speed_kmph=("ocean_current_speed_kmph", "max"),
-        ocean_current_direction_deg=("ocean_current_direction_deg", "mean"),
         visibility_m=("visibility_m", "min"),
     )
+
 
     wave_scores: List[float] = []
     steep_scores: List[float] = []
@@ -281,14 +309,11 @@ def calculate_route_weather_risk(
     for _, row in wp_agg.iterrows():
         pid = int(row["point_id"])
         wh = float(row["wave_height_m"]) if pd.notna(row["wave_height_m"]) else 0.0
-        wp_sec = float(row["wave_period_s"]) if pd.notna(row["wave_period_s"]) else 10.0
-        cs = float(row["ocean_current_speed_kmph"]) if pd.notna(row["ocean_current_speed_kmph"]) else 0.0
-        cd = float(row["ocean_current_direction_deg"]) if pd.notna(row["ocean_current_direction_deg"]) else None
+        s_steep = float(row["wave_steepness_risk"])
+        s_curr = float(row["current_risk"])
         vis = float(row["visibility_m"]) if pd.notna(row["visibility_m"]) else VISIBILITY_CLEAR_M
 
         s_wave = score_wave_height(wh)
-        s_steep = score_wave_steepness(wh, wp_sec)
-        s_curr = score_ocean_current(cs, cd, bearings_by_point.get(pid))
         s_vis = score_visibility(vis)
 
         comp = (
