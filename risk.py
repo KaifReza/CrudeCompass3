@@ -1,3 +1,4 @@
+
 from __future__ import annotations
 
 import math
@@ -12,311 +13,543 @@ import pandas as pd
 # 1. CONFIGURABLE WEATHER RISK THRESHOLDS & WEIGHTS
 # ==============================================================================
 
-# Component weights (must sum to 1.0)
-WEIGHT_WAVE_HEIGHT: float = 0.35       # Significant wave height hazard
-WEIGHT_WAVE_STEEPNESS: float = 0.20    # Short-period steep waves (slamming/pitching risk)
-WEIGHT_CURRENT_FORCE: float = 0.25     # Strong / opposing ocean current hazard
-WEIGHT_VISIBILITY: float = 0.20        # Low visibility (fog, squalls, collision risk)
+WEIGHT_WAVE_HEIGHT = 0.35
+WEIGHT_WAVE_STEEPNESS = 0.20
+WEIGHT_CURRENT_FORCE = 0.25
+WEIGHT_VISIBILITY = 0.20
 
-# Operational maritime reference thresholds (Tanker / VLCC / Suezmax safety limits)
-WAVE_HEIGHT_SAFE_M: float = 1.5        # Below this: minimal wave risk
-WAVE_HEIGHT_SEVERE_M: float = 6.0      # At/above this: 100/100 wave height risk
+WAVE_HEIGHT_SAFE_M = 1.5
+WAVE_HEIGHT_SEVERE_M = 6.0
 
-STEEPNESS_SAFE_RATIO: float = 0.02     # wave_height / wavelength threshold (calm swell)
-STEEPNESS_SEVERE_RATIO: float = 0.08   # At/above this: dangerous steep sea state
+STEEPNESS_SAFE_RATIO = 0.02
+STEEPNESS_SEVERE_RATIO = 0.08
 
-CURRENT_SAFE_KMPH: float = 1.5         # Below this: minimal current hazard
-CURRENT_SEVERE_KMPH: float = 8.0       # At/above this: 100/100 current hazard
+CURRENT_SAFE_KMPH = 1.5
+CURRENT_SEVERE_KMPH = 8.0
 
-VISIBILITY_CLEAR_M: float = 10_000.0   # >= 10 km: clear visibility (0 risk)
-VISIBILITY_DANGER_M: float = 1_000.0   # <= 1 km: dense fog / heavy squall (100 risk)
+VISIBILITY_CLEAR_M = 10000.0
+VISIBILITY_DANGER_M = 1000.0
 
-# Peak-vs-Mean blending: accounts for both sustained rough seas and severe storm spikes
-MEAN_RISK_BLEND: float = 0.60
-PEAK_RISK_BLEND: float = 0.40
+MEAN_RISK_BLEND = 0.60
+PEAK_RISK_BLEND = 0.40
 
-EARTH_RADIUS_KM: float = 6371.0088
+EARTH_RADIUS_KM = 6371.0088
+
+# Weather data validity window
+FORECAST_DAYS = 8
 
 
 # ==============================================================================
-# 2. GEODESIC & VECTOR HELPERS (North = 0 deg, East = 90 deg)
+# 2. GEODESIC & VECTOR HELPERS
 # ==============================================================================
 
-def forward_bearing_deg(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    """
-    Ship travel vector bearing from (lat1, lon1) -> (lat2, lon2).
-    Convention: North = 0 deg, East = 90 deg, South = 180 deg, West = 270 deg.
-    """
-    phi1, phi2 = math.radians(lat1), math.radians(lat2)
+def forward_bearing_deg(
+    lat1: float,
+    lon1: float,
+    lat2: float,
+    lon2: float
+) -> float:
+
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
     dlambda = math.radians(lon2 - lon1)
 
     y = math.sin(dlambda) * math.cos(phi2)
-    x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(dlambda)
+
+    x = (
+        math.cos(phi1) * math.sin(phi2)
+        - math.sin(phi1) * math.cos(phi2) * math.cos(dlambda)
+    )
+
     return (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
 
 
-def smallest_angle_diff_deg(angle_a: float, angle_b: float) -> float:
-    """Smallest angular difference in [0, 180] degrees."""
-    return abs(((angle_a - angle_b + 180.0) % 360.0) - 180.0)
+def smallest_angle_diff_deg(
+    angle_a: float,
+    angle_b: float
+) -> float:
+
+    return abs(
+        ((angle_a - angle_b + 180.0) % 360.0) - 180.0
+    )
 
 
 def _clamp_score(value: float) -> float:
-    """Clamps a risk score into [0.0, 100.0]."""
+
     return float(max(0.0, min(100.0, value)))
 
 
 # ==============================================================================
-# 3. INDIVIDUAL WEATHER HAZARD SUB-SCORES (0 to 100)
+# 3. INDIVIDUAL WEATHER HAZARD SUB-SCORES
 # ==============================================================================
 
 def score_wave_height(wave_height_m: float) -> float:
-    """Scores significant wave height hazard from 0 (calm) to 100 (severe)."""
+
+    if not math.isfinite(wave_height_m):
+        return 0.0
+
     if wave_height_m <= WAVE_HEIGHT_SAFE_M:
         return 0.0
-    ratio = (wave_height_m - WAVE_HEIGHT_SAFE_M) / (WAVE_HEIGHT_SEVERE_M - WAVE_HEIGHT_SAFE_M)
+
+    ratio = (
+        (wave_height_m - WAVE_HEIGHT_SAFE_M)
+        / (WAVE_HEIGHT_SEVERE_M - WAVE_HEIGHT_SAFE_M)
+    )
+
     return _clamp_score(ratio * 100.0)
 
 
-def score_wave_steepness(wave_height_m: float, wave_period_s: float) -> float:
-    """
-    Computes deep-water wave steepness S = H / L, where L = (g * T^2) / (2 * pi).
-    Short-period high waves cause severe vessel slamming and cargo stress.
-    """
-    if wave_height_m <= 0.0 or wave_period_s <= 0.0:
+def score_wave_steepness(
+    wave_height_m: float,
+    wave_period_s: float
+) -> float:
+
+    if (
+        not math.isfinite(wave_height_m)
+        or not math.isfinite(wave_period_s)
+        or wave_height_m <= 0.0
+        or wave_period_s <= 0.0
+    ):
         return 0.0
-    wavelength_m = (9.80665 * (wave_period_s ** 2)) / (2.0 * math.pi)
+
+    wavelength_m = (
+        9.80665 * (wave_period_s ** 2)
+    ) / (2.0 * math.pi)
+
     steepness = wave_height_m / max(wavelength_m, 1.0)
 
     if steepness <= STEEPNESS_SAFE_RATIO:
         return 0.0
-    ratio = (steepness - STEEPNESS_SAFE_RATIO) / (STEEPNESS_SEVERE_RATIO - STEEPNESS_SAFE_RATIO)
+
+    ratio = (
+        (steepness - STEEPNESS_SAFE_RATIO)
+        / (STEEPNESS_SEVERE_RATIO - STEEPNESS_SAFE_RATIO)
+    )
+
     return _clamp_score(ratio * 100.0)
 
 
 def score_ocean_current(
     current_speed_kmph: float,
     current_dir_deg: Optional[float] = None,
-    ship_bearing_deg: Optional[float] = None,
+    ship_bearing_deg: Optional[float] = None
 ) -> float:
-    """
-    Scores ocean current risk based on speed and directional opposition to ship heading.
-    Head-on currents amplify navigational/control hazard; following currents reduce it.
-    """
+
+    if not math.isfinite(current_speed_kmph):
+        return 0.0
+
     if current_speed_kmph <= CURRENT_SAFE_KMPH:
         base_score = 0.0
+
     else:
-        ratio = (current_speed_kmph - CURRENT_SAFE_KMPH) / (CURRENT_SEVERE_KMPH - CURRENT_SAFE_KMPH)
+        ratio = (
+            (current_speed_kmph - CURRENT_SAFE_KMPH)
+            / (CURRENT_SEVERE_KMPH - CURRENT_SAFE_KMPH)
+        )
+
         base_score = _clamp_score(ratio * 100.0)
 
-    if current_dir_deg is None or ship_bearing_deg is None or pd.isna(current_dir_deg):
+    if (
+        current_dir_deg is None
+        or ship_bearing_deg is None
+        or not math.isfinite(current_dir_deg)
+    ):
         return base_score
 
-    # delta_theta = 0 deg (following) -> 0.75x risk; 180 deg (head-on) -> 1.25x risk
-    delta_theta = smallest_angle_diff_deg(ship_bearing_deg, float(current_dir_deg))
-    direction_factor = 1.0 - 0.25 * math.cos(math.radians(delta_theta))
+    delta_theta = smallest_angle_diff_deg(
+        ship_bearing_deg,
+        current_dir_deg
+    )
+
+    direction_factor = (
+        1.0 - 0.25 * math.cos(math.radians(delta_theta))
+    )
+
     return _clamp_score(base_score * direction_factor)
 
 
 def score_visibility(visibility_m: float) -> float:
-    """Scores low-visibility collision/navigation risk from 0 (>=10 km) to 100 (<=1 km)."""
+
+    if not math.isfinite(visibility_m):
+        return 0.0
+
     if visibility_m >= VISIBILITY_CLEAR_M:
         return 0.0
+
     if visibility_m <= VISIBILITY_DANGER_M:
         return 100.0
-    ratio = (VISIBILITY_CLEAR_M - visibility_m) / (VISIBILITY_CLEAR_M - VISIBILITY_DANGER_M)
+
+    ratio = (
+        (VISIBILITY_CLEAR_M - visibility_m)
+        / (VISIBILITY_CLEAR_M - VISIBILITY_DANGER_M)
+    )
+
     return _clamp_score(ratio * 100.0)
 
 
 def classify_risk_band(risk_score: float) -> str:
-    """Maps a 0–100 numerical risk score to a human-readable operational tier."""
+
     if risk_score < 25.0:
         return "LOW"
+
     if risk_score < 50.0:
         return "MODERATE"
+
     if risk_score < 75.0:
         return "HIGH"
+
     return "CRITICAL"
 
 
 # ==============================================================================
-# 4. WAYPOINT & ROUTE WEATHER RISK ENGINE
+# 4. WAYPOINT ORDERING
 # ==============================================================================
 
-def _prepare_ordered_waypoints(waypoints_df: pd.DataFrame, route_id: int) -> pd.DataFrame:
-    """
-    Orders waypoints from ORIGIN -> DESTINATION.
-    In `seeding_waypoints.csv`, seq=1 starts at the Indian destination port,
-    so sorting `seq` DESCENDING gives the true ship heading vector.
-    """
-    sub = waypoints_df[waypoints_df["route_id"] == route_id].copy()
+def _prepare_ordered_waypoints(
+    waypoints_df: pd.DataFrame,
+    route_id: int
+) -> pd.DataFrame:
+
+    sub = waypoints_df[
+        waypoints_df["route_id"] == route_id
+    ].copy()
+
     if sub.empty:
         return sub
-    return sub.sort_values("seq", ascending=False).reset_index(drop=True)
 
+    # seq=1 is the Indian destination port.
+    # Descending order gives ship travel direction.
+
+    return sub.sort_values(
+        "seq",
+        ascending=False
+    ).reset_index(drop=True)
+
+
+# ==============================================================================
+# 5. WEATHER RESULTS CONVERSION
+# ==============================================================================
 
 def weather_results_to_df(
-    weather_results: List[Tuple[int, List[Dict[str, Any]]]],
+    weather_results: List[Tuple[int, List[Dict[str, Any]]]]
 ) -> pd.DataFrame:
-    """
-    Converts the return value of either `fetch_weather()` or `call_weather_api()`
-    from `stat_weather_data.py` into a standardized DataFrame matching `waypoint_weather.csv`.
-    """
-    rows: List[Dict[str, Any]] = []
-    for point_id, records in weather_results:
-        for rec in records:
-            wh = rec.get("wave_height_m") if rec.get("wave_height_m") is not None else rec.get("wave_height")
-            wp = rec.get("wave_period_s") if rec.get("wave_period_s") is not None else rec.get("wave_period")
-            cs = rec.get("ocean_current_speed_kmph") if rec.get("ocean_current_speed_kmph") is not None else rec.get("ocean_current_speed")
-            cd = rec.get("ocean_current_direction_deg") if rec.get("ocean_current_direction_deg") is not None else rec.get("ocean_current_direction")
-            vis = rec.get("visibility_m") if rec.get("visibility_m") is not None else rec.get("visibility")
 
-            rows.append(
-                {
-                    "point_id": point_id,
-                    "timestamp": rec.get("timestamp"),
-                    "wave_height_m": wh,
-                    "wave_period_s": wp,
-                    "ocean_current_speed_kmph": cs,
-                    "ocean_current_direction_deg": cd,
-                    "visibility_m": vis,
-                }
-            )
-    if not rows:
-        return pd.DataFrame(
-            columns=[
-                "point_id",
-                "timestamp",
-                "wave_height_m",
-                "wave_period_s",
-                "ocean_current_speed_kmph",
-                "ocean_current_direction_deg",
-                "visibility_m",
-            ]
-        )
-    return pd.DataFrame(rows)
+    rows = []
+
+    for point_id, records in weather_results:
+
+        for rec in records:
+
+            rows.append({
+                "point_id": point_id,
+                "timestamp": rec.get("timestamp"),
+
+                "wave_height_m": (
+                    rec.get("wave_height_m")
+                    if rec.get("wave_height_m") is not None
+                    else rec.get("wave_height")
+                ),
+
+                "wave_period_s": (
+                    rec.get("wave_period_s")
+                    if rec.get("wave_period_s") is not None
+                    else rec.get("wave_period")
+                ),
+
+                "ocean_current_speed_kmph": (
+                    rec.get("ocean_current_speed_kmph")
+                    if rec.get("ocean_current_speed_kmph") is not None
+                    else rec.get("ocean_current_speed")
+                ),
+
+                "ocean_current_direction_deg": (
+                    rec.get("ocean_current_direction_deg")
+                    if rec.get("ocean_current_direction_deg") is not None
+                    else rec.get("ocean_current_direction")
+                ),
+
+                "visibility_m": (
+                    rec.get("visibility_m")
+                    if rec.get("visibility_m") is not None
+                    else rec.get("visibility")
+                )
+            })
+
+    columns = [
+        "point_id",
+        "timestamp",
+        "wave_height_m",
+        "wave_period_s",
+        "ocean_current_speed_kmph",
+        "ocean_current_direction_deg",
+        "visibility_m"
+    ]
+
+    return pd.DataFrame(rows, columns=columns)
+
+
+# ==============================================================================
+# 6. UNKNOWN RISK RESULT
+# ==============================================================================
+
+def _unknown_risk_result(
+    route_id: int,
+    route_row: pd.Series,
+    coverage_pct: float = 0.0,
+    evaluated: int = 0
+) -> Dict[str, Any]:
+
+    return {
+        "route_id": int(route_id),
+        "route_name": str(route_row["name"]),
+        "route_type": str(route_row.get("route_type", "")),
+
+        "waypoints_evaluated": int(evaluated),
+        "weather_coverage_pct": round(coverage_pct, 1),
+
+        "wave_height_risk": None,
+        "wave_steepness_risk": None,
+        "current_risk": None,
+        "visibility_risk": None,
+
+        "max_wave_height_m": None,
+        "min_visibility_m": None,
+        "max_current_speed_kmph": None,
+
+        "weather_risk_score": None,
+        "risk_level": "UNKNOWN"
+    }
+
+
+# ==============================================================================
+# 7. MAIN ROUTE WEATHER RISK ENGINE
+# ==============================================================================
 
 def calculate_route_weather_risk(
     route_id: int,
     routes_df: pd.DataFrame,
     waypoints_df: pd.DataFrame,
-    weather_df: Optional[pd.DataFrame] = None,
+    weather_df: Optional[pd.DataFrame] = None
 ) -> Dict[str, Any]:
-    """
-    Computes weather risk breakdown (0–100) for a single `route_id` using
-    conservative arrival-window metrics (mean + worst-case percentile across timestamps).
-    """
-    route_match = routes_df[routes_df["route_id"] == route_id]
+
+    route_match = routes_df[
+        routes_df["route_id"] == route_id
+    ]
+
     if route_match.empty:
-        raise ValueError(f"route_id={route_id} not found in routes_df")
+        raise ValueError(
+            f"route_id={route_id} not found in routes_df"
+        )
+
     route_row = route_match.iloc[0]
 
-    ordered_wp = _prepare_ordered_waypoints(waypoints_df, route_id)
-    if ordered_wp.empty or weather_df is None or weather_df.empty:
-        return {
-            "route_id": int(route_id),
-            "route_name": str(route_row["name"]),
-            "route_type": str(route_row.get("route_type", "")),
-            "waypoints_evaluated": 0,
-            "weather_coverage_pct": 0.0,
-            "wave_height_risk": 0.0,
-            "wave_steepness_risk": 0.0,
-            "current_risk": 0.0,
-            "visibility_risk": 0.0,
-            "max_wave_height_m": None,
-            "min_visibility_m": None,
-            "max_current_speed_kmph": None,
-            "weather_risk_score": 0.0,
-            "risk_level": "UNKNOWN",
-        }
+    ordered_wp = _prepare_ordered_waypoints(
+        waypoints_df,
+        route_id
+    )
 
-    # Compute leg headings for each waypoint
-    bearings_by_point: Dict[int, float] = {}
+    if ordered_wp.empty:
+        return _unknown_risk_result(route_id, route_row)
+
+    if weather_df is None or weather_df.empty:
+        return _unknown_risk_result(route_id, route_row)
+
+    # --------------------------------------------------------------------------
+    # A. Calculate ship heading for every waypoint
+    # --------------------------------------------------------------------------
+
+    bearings_by_point = {}
+
     for i in range(len(ordered_wp) - 1):
+
         p1 = ordered_wp.iloc[i]
         p2 = ordered_wp.iloc[i + 1]
-        bearings_by_point[int(p1["point_id"])] = forward_bearing_deg(
-            p1["lat"], p1["lon"], p2["lat"], p2["lon"]
+
+        bearings_by_point[int(p1["point_id"])] = (
+            forward_bearing_deg(
+                float(p1["lat"]),
+                float(p1["lon"]),
+                float(p2["lat"]),
+                float(p2["lon"])
+            )
         )
+
     if len(ordered_wp) >= 2:
+
         last_pid = int(ordered_wp.iloc[-1]["point_id"])
         prev_pid = int(ordered_wp.iloc[-2]["point_id"])
+
         bearings_by_point[last_pid] = bearings_by_point[prev_pid]
 
+    # --------------------------------------------------------------------------
+    # B. Select weather records belonging to this route
+    # --------------------------------------------------------------------------
+
     wp_ids = ordered_wp["point_id"].astype(int).tolist()
-    w_sub = weather_df[weather_df["point_id"].isin(wp_ids)].copy()
+
+    w_sub = weather_df[
+        weather_df["point_id"].isin(wp_ids)
+    ].copy()
 
     if w_sub.empty:
-        return {
-            "route_id": int(route_id),
-            "route_name": str(route_row["name"]),
-            "route_type": str(route_row.get("route_type", "")),
-            "waypoints_evaluated": 0,
-            "weather_coverage_pct": 0.0,
-            "wave_height_risk": 0.0,
-            "wave_steepness_risk": 0.0,
-            "current_risk": 0.0,
-            "visibility_risk": 0.0,
-            "max_wave_height_m": None,
-            "min_visibility_m": None,
-            "max_current_speed_kmph": None,
-            "weather_risk_score": 0.0,
-            "risk_level": "UNKNOWN",
-        }
+        return _unknown_risk_result(route_id, route_row)
 
-    # Aggregate arrival window conservatively per waypoint (worst-case conditions in window)
+    # --------------------------------------------------------------------------
+    # C. Remove expired and excessively distant forecast observations
+    # --------------------------------------------------------------------------
 
-    # Calculate steepness for each actual weather observation.
+    required_columns = [
+        "timestamp",
+        "wave_height_m",
+        "wave_period_s",
+        "ocean_current_speed_kmph",
+        "ocean_current_direction_deg",
+        "visibility_m"
+    ]
+
+    missing_columns = [
+        col for col in required_columns
+        if col not in w_sub.columns
+    ]
+
+    if missing_columns:
+        raise ValueError(
+            f"Weather data is missing columns: {missing_columns}"
+        )
+
+    now = pd.Timestamp.now(tz="UTC")
+
+    forecast_limit = now + pd.Timedelta(days=FORECAST_DAYS)
+
+    w_sub["timestamp"] = pd.to_datetime(
+        w_sub["timestamp"],
+        errors="coerce",
+        utc=True
+    )
+
+    w_sub = w_sub.dropna(
+        subset=["timestamp"]
+    )
+
+    w_sub = w_sub[
+        (w_sub["timestamp"] >= now)
+        & (w_sub["timestamp"] <= forecast_limit)
+    ].copy()
+
+    # --------------------------------------------------------------------------
+    # D. Remove incomplete or invalid observations
+    # --------------------------------------------------------------------------
+
+    numeric_columns = [
+        "wave_height_m",
+        "wave_period_s",
+        "ocean_current_speed_kmph",
+        "ocean_current_direction_deg",
+        "visibility_m"
+    ]
+
+    for col in numeric_columns:
+
+        w_sub[col] = pd.to_numeric(
+            w_sub[col],
+            errors="coerce"
+        )
+
+        w_sub[col] = w_sub[col].replace(
+            [np.inf, -np.inf],
+            np.nan
+        )
+
+    # All five measurements are required for a complete observation.
+    w_sub = w_sub.dropna(
+        subset=numeric_columns
+    ).copy()
+
+    # Reject physically invalid negative values.
+    w_sub = w_sub[
+        (w_sub["wave_height_m"] >= 0)
+        & (w_sub["wave_period_s"] > 0)
+        & (w_sub["ocean_current_speed_kmph"] >= 0)
+        & (w_sub["visibility_m"] >= 0)
+    ].copy()
+
+    if w_sub.empty:
+        return _unknown_risk_result(route_id, route_row)
+
+    # --------------------------------------------------------------------------
+    # E. Calculate risk for every weather observation
+    # --------------------------------------------------------------------------
+
     w_sub["wave_steepness_risk"] = w_sub.apply(
         lambda row: score_wave_steepness(
             float(row["wave_height_m"]),
             float(row["wave_period_s"])
-        )
-        if pd.notna(row["wave_height_m"])
-        and pd.notna(row["wave_period_s"])
-        else 0.0,
+        ),
         axis=1
     )
 
-        # Calculate current risk for each actual weather observation.
     w_sub["current_risk"] = w_sub.apply(
         lambda row: score_ocean_current(
             float(row["ocean_current_speed_kmph"]),
-            float(row["ocean_current_direction_deg"])
-            if pd.notna(row["ocean_current_direction_deg"]) else None,
-            bearings_by_point.get(int(row["point_id"]))
-        )
-        if pd.notna(row["ocean_current_speed_kmph"])
-        else 0.0,
+            float(row["ocean_current_direction_deg"]),
+            bearings_by_point.get(
+                int(row["point_id"])
+            )
+        ),
         axis=1
     )
 
-    # Aggregate weather data per waypoint.
-    wp_agg = w_sub.groupby("point_id", as_index=False).agg(
+    # --------------------------------------------------------------------------
+    # F. Aggregate worst-case conditions per waypoint
+    # --------------------------------------------------------------------------
+
+    wp_agg = w_sub.groupby(
+        "point_id",
+        as_index=False
+    ).agg(
         wave_height_m=("wave_height_m", "max"),
-        wave_steepness_risk=("wave_steepness_risk", "max"),
+
+        wave_steepness_risk=(
+            "wave_steepness_risk",
+            "max"
+        ),
+
         current_risk=("current_risk", "max"),
-        ocean_current_speed_kmph=("ocean_current_speed_kmph", "max"),
-        visibility_m=("visibility_m", "min"),
+
+        ocean_current_speed_kmph=(
+            "ocean_current_speed_kmph",
+            "max"
+        ),
+
+        visibility_m=("visibility_m", "min")
     )
 
+    if wp_agg.empty:
+        return _unknown_risk_result(route_id, route_row)
 
-    wave_scores: List[float] = []
-    steep_scores: List[float] = []
-    curr_scores: List[float] = []
-    vis_scores: List[float] = []
-    wp_composite_scores: List[float] = []
+    # --------------------------------------------------------------------------
+    # G. Calculate individual and composite waypoint risks
+    # --------------------------------------------------------------------------
+
+    wave_scores = []
+    steep_scores = []
+    curr_scores = []
+    vis_scores = []
+    composite_scores = []
 
     for _, row in wp_agg.iterrows():
-        pid = int(row["point_id"])
-        wh = float(row["wave_height_m"]) if pd.notna(row["wave_height_m"]) else 0.0
+
+        wh = float(row["wave_height_m"])
+
         s_steep = float(row["wave_steepness_risk"])
         s_curr = float(row["current_risk"])
-        vis = float(row["visibility_m"]) if pd.notna(row["visibility_m"]) else VISIBILITY_CLEAR_M
+
+        vis = float(row["visibility_m"])
 
         s_wave = score_wave_height(wh)
         s_vis = score_visibility(vis)
 
-        comp = (
+        composite = (
             WEIGHT_WAVE_HEIGHT * s_wave
             + WEIGHT_WAVE_STEEPNESS * s_steep
             + WEIGHT_CURRENT_FORCE * s_curr
@@ -327,67 +560,148 @@ def calculate_route_weather_risk(
         steep_scores.append(s_steep)
         curr_scores.append(s_curr)
         vis_scores.append(s_vis)
-        wp_composite_scores.append(comp)
 
-    mean_risk = float(np.mean(wp_composite_scores))
-    peak_risk = float(np.percentile(wp_composite_scores, 90))  # 90th percentile storm spike
-    final_risk = _clamp_score(MEAN_RISK_BLEND * mean_risk + PEAK_RISK_BLEND * peak_risk)
+        composite_scores.append(composite)
 
-    coverage_pct = (len(wp_agg) / max(len(ordered_wp), 1)) * 100.0
+    # --------------------------------------------------------------------------
+    # H. Calculate final route risk
+    # --------------------------------------------------------------------------
+
+    mean_risk = float(
+        np.mean(composite_scores)
+    )
+
+    peak_risk = float(
+        np.percentile(composite_scores, 90)
+    )
+
+    final_risk = _clamp_score(
+        MEAN_RISK_BLEND * mean_risk
+        + PEAK_RISK_BLEND * peak_risk
+    )
+
+    coverage_pct = (
+        len(wp_agg) / max(len(ordered_wp), 1)
+    ) * 100.0
 
     return {
         "route_id": int(route_id),
         "route_name": str(route_row["name"]),
         "route_type": str(route_row.get("route_type", "")),
+
         "waypoints_evaluated": int(len(wp_agg)),
         "weather_coverage_pct": round(coverage_pct, 1),
-        "wave_height_risk": round(float(np.mean(wave_scores)), 2),
-        "wave_steepness_risk": round(float(np.mean(steep_scores)), 2),
-        "current_risk": round(float(np.mean(curr_scores)), 2),
-        "visibility_risk": round(float(np.mean(vis_scores)), 2),
-        "max_wave_height_m": round(float(wp_agg["wave_height_m"].max()), 2),
-        "min_visibility_m": round(float(wp_agg["visibility_m"].min()), 1),
-        "max_current_speed_kmph": round(float(wp_agg["ocean_current_speed_kmph"].max()), 2),
+
+        "wave_height_risk": round(
+            float(np.mean(wave_scores)), 2
+        ),
+
+        "wave_steepness_risk": round(
+            float(np.mean(steep_scores)), 2
+        ),
+
+        "current_risk": round(
+            float(np.mean(curr_scores)), 2
+        ),
+
+        "visibility_risk": round(
+            float(np.mean(vis_scores)), 2
+        ),
+
+        "max_wave_height_m": round(
+            float(wp_agg["wave_height_m"].max()), 2
+        ),
+
+        "min_visibility_m": round(
+            float(wp_agg["visibility_m"].min()), 1
+        ),
+
+        "max_current_speed_kmph": round(
+            float(wp_agg["ocean_current_speed_kmph"].max()), 2
+        ),
+
         "weather_risk_score": round(final_risk, 2),
-        "risk_level": classify_risk_band(final_risk),
+
+        "risk_level": classify_risk_band(final_risk)
     }
 
+
+# ==============================================================================
+# 8. COMPARE WEATHER RISKS BETWEEN ROUTES
+# ==============================================================================
 
 def compare_route_weather_risks(
     route_ids: List[int],
     routes_df: pd.DataFrame,
     waypoints_df: pd.DataFrame,
-    weather_df: Optional[pd.DataFrame] = None,
+    weather_df: Optional[pd.DataFrame] = None
 ) -> Dict[str, Any]:
-    """
-    Compares weather risk scores across candidate routes (e.g., Suez vs Cape)
-    and identifies the safest maritime weather corridor.
-    """
+
     results = [
-        calculate_route_weather_risk(rid, routes_df, waypoints_df, weather_df)
+        calculate_route_weather_risk(
+            rid,
+            routes_df,
+            waypoints_df,
+            weather_df
+        )
         for rid in route_ids
     ]
-    results.sort(key=lambda x: x["weather_risk_score"])
-    safest = results[0] if results else None
+
+    # Unknown routes must never be ranked as the safest.
+    known_results = [
+        result
+        for result in results
+        if result["weather_risk_score"] is not None
+    ]
+
+    known_results.sort(
+        key=lambda x: x["weather_risk_score"]
+    )
+
+    safest = (
+        known_results[0]
+        if known_results
+        else None
+    )
 
     return {
-        "safest_route": safest["route_name"] if safest else None,
-        "safest_route_id": safest["route_id"] if safest else None,
-        "lowest_weather_risk_score": safest["weather_risk_score"] if safest else None,
-        "routes": results,
+        "safest_route": (
+            safest["route_name"]
+            if safest else None
+        ),
+
+        "safest_route_id": (
+            safest["route_id"]
+            if safest else None
+        ),
+
+        "lowest_weather_risk_score": (
+            safest["weather_risk_score"]
+            if safest else None
+        ),
+
+        "routes": results
     }
 
 
 # ==============================================================================
-# 5. CSV LOADER HELPER
+# 9. CSV LOADER HELPER
 # ==============================================================================
 
 def load_weather_risk_data(
     routes_path: Union[str, Path],
     waypoints_path: Union[str, Path],
-    weather_path: Optional[Union[str, Path]] = None,
+    weather_path: Optional[Union[str, Path]] = None
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Optional[pd.DataFrame]]:
+
     routes_df = pd.read_csv(routes_path)
+
     waypoints_df = pd.read_csv(waypoints_path)
-    weather_df = pd.read_csv(weather_path) if weather_path else None
+
+    weather_df = (
+        pd.read_csv(weather_path)
+        if weather_path
+        else None
+    )
+
     return routes_df, waypoints_df, weather_df

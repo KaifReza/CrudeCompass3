@@ -1,5 +1,6 @@
 
 import math
+from numbers import Real
 
 
 # =====================================================
@@ -9,28 +10,28 @@ import math
 DEFAULT_ROUTE_METRICS = {
     "Wait": {
         "distance_km": 1650.0,
-        "transit_time_hours": 45.0
+        "transit_time_hours": 45.0,
     },
     "Reroute": {
         "distance_km": 1800.0,
-        "transit_time_hours": 55.0
+        "transit_time_hours": 55.0,
     },
     "Switch Supplier": {
         "distance_km": 2000.0,
-        "transit_time_hours": 60.0
-    }
+        "transit_time_hours": 60.0,
+    },
 }
 
 DEFAULT_RISKS = {
     "Wait": 4.94,
     "Reroute": 1.99,
-    "Switch Supplier": 2.50
+    "Switch Supplier": 2.50,
 }
 
 DEFAULT_DELAY_HOURS = {
     "Wait": 48.0,
     "Reroute": 12.0,
-    "Switch Supplier": 8.0
+    "Switch Supplier": 8.0,
 }
 
 
@@ -40,11 +41,26 @@ DEFAULT_DELAY_HOURS = {
 
 def validate_non_negative(name, value):
 
-    if not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, Real):
         raise ValueError(f"{name} must be a number.")
 
-    if not math.isfinite(value) or value < 0:
-        raise ValueError(f"{name} must be finite and non-negative.")
+    if not math.isfinite(float(value)):
+        raise ValueError(f"{name} must be finite.")
+
+    if value < 0:
+        raise ValueError(f"{name} cannot be negative.")
+
+    return float(value)
+
+
+def validate_percentage(name, value):
+
+    value = validate_non_negative(name, value)
+
+    if value > 100:
+        raise ValueError(f"{name} cannot exceed 100%.")
+
+    return value
 
 
 # =====================================================
@@ -57,23 +73,43 @@ def calculate_landed_cost(
     freight_cost,
     insurance_cost,
     other_charges,
-    delay_cost=0
+    delay_cost=0,
 ):
 
-    values = {
-        "Crude price": crude_price_per_barrel,
-        "Shipment volume": barrels,
-        "Freight cost": freight_cost,
-        "Insurance cost": insurance_cost,
-        "Other charges": other_charges,
-        "Delay cost": delay_cost
-    }
+    crude_price_per_barrel = validate_non_negative(
+        "Crude price",
+        crude_price_per_barrel,
+    )
 
-    for name, value in values.items():
-        validate_non_negative(name, value)
+    barrels = validate_non_negative(
+        "Shipment volume",
+        barrels,
+    )
+
+    freight_cost = validate_non_negative(
+        "Freight cost",
+        freight_cost,
+    )
+
+    insurance_cost = validate_non_negative(
+        "Insurance cost",
+        insurance_cost,
+    )
+
+    other_charges = validate_non_negative(
+        "Other charges",
+        other_charges,
+    )
+
+    delay_cost = validate_non_negative(
+        "Delay cost",
+        delay_cost,
+    )
 
     if barrels <= 0:
-        raise ValueError("Shipment volume must be greater than zero.")
+        raise ValueError(
+            "Shipment volume must be greater than zero."
+        )
 
     crude_cost = crude_price_per_barrel * barrels
 
@@ -107,61 +143,90 @@ def compare_decisions(
     risk_loading_factor=3.0,
     other_charge_per_barrel=0.50,
     daily_delay_cost=50000,
-    supplier_price_premium_per_barrel=4.0
+    supplier_price_premium_per_barrel=4.0,
 ):
 
     # -------------------------------------------------
-    # 1. Validate general inputs
+    # 1. VALIDATE GENERAL INPUTS
     # -------------------------------------------------
 
-    validate_non_negative("Shipment volume", barrels)
-    validate_non_negative("Crude price", crude_price)
-    validate_non_negative("Disruption impact", disruption_impact)
+    barrels = validate_non_negative(
+        "Shipment volume",
+        barrels,
+    )
+
+    crude_price = validate_non_negative(
+        "Crude price",
+        crude_price,
+    )
+
+    disruption_impact = validate_non_negative(
+        "Disruption impact",
+        disruption_impact,
+    )
 
     if barrels <= 0:
-        raise ValueError("Shipment volume must be greater than zero.")
+        raise ValueError(
+            "Shipment volume must be greater than zero."
+        )
 
-    validate_non_negative(
+    freight_rate_per_barrel_km = validate_non_negative(
         "Freight rate",
-        freight_rate_per_barrel_km
+        freight_rate_per_barrel_km,
     )
 
-    validate_non_negative(
+    insurance_rate_percent = validate_non_negative(
         "Insurance rate",
-        insurance_rate_percent
+        insurance_rate_percent,
     )
 
-    validate_non_negative(
+    risk_loading_factor = validate_non_negative(
         "Risk loading factor",
-        risk_loading_factor
+        risk_loading_factor,
     )
 
-    validate_non_negative(
+    other_charge_per_barrel = validate_non_negative(
         "Other charge per barrel",
-        other_charge_per_barrel
+        other_charge_per_barrel,
     )
 
-    validate_non_negative(
+    daily_delay_cost = validate_non_negative(
         "Daily delay cost",
-        daily_delay_cost
+        daily_delay_cost,
     )
 
-    validate_non_negative(
+    supplier_price_premium_per_barrel = validate_non_negative(
         "Supplier price premium",
-        supplier_price_premium_per_barrel
+        supplier_price_premium_per_barrel,
     )
 
     # -------------------------------------------------
-    # 2. Load scenario risks
+    # 2. LOAD SCENARIO RISKS
     # -------------------------------------------------
 
     risks = DEFAULT_RISKS.copy()
 
     if scenario_risks is not None:
-        risks.update(scenario_risks)
+
+        if not isinstance(scenario_risks, dict):
+            raise ValueError(
+                "Scenario risks must be supplied as a dictionary."
+            )
+
+        for name, value in scenario_risks.items():
+
+            if name not in DEFAULT_RISKS:
+                raise ValueError(
+                    f"Unknown scenario: {name}"
+                )
+
+            risks[name] = validate_percentage(
+                f"{name} risk",
+                value,
+            )
 
     # -------------------------------------------------
-    # 3. Load route metrics
+    # 3. LOAD ROUTE METRICS
     # -------------------------------------------------
 
     route_metrics = {
@@ -171,47 +236,76 @@ def compare_decisions(
 
     if scenario_route_metrics is not None:
 
+        if not isinstance(scenario_route_metrics, dict):
+            raise ValueError(
+                "Route metrics must be supplied as a dictionary."
+            )
+
         for name, metrics in scenario_route_metrics.items():
 
             if name not in route_metrics:
-                raise ValueError(f"Unknown scenario: {name}")
+                raise ValueError(
+                    f"Unknown scenario: {name}"
+                )
+
+            if not isinstance(metrics, dict):
+                raise ValueError(
+                    f"Invalid route metrics for {name}."
+                )
 
             route_metrics[name].update(metrics)
 
     # -------------------------------------------------
-    # 4. Load estimated delay hours
+    # 4. LOAD ESTIMATED DELAY HOURS
     # -------------------------------------------------
 
     delays = DEFAULT_DELAY_HOURS.copy()
 
     if scenario_delay_hours is not None:
-        delays.update(scenario_delay_hours)
+
+        if not isinstance(scenario_delay_hours, dict):
+            raise ValueError(
+                "Scenario delays must be supplied as a dictionary."
+            )
+
+        for name, value in scenario_delay_hours.items():
+
+            if name not in delays:
+                raise ValueError(
+                    f"Unknown delay scenario: {name}"
+                )
+
+            delays[name] = validate_non_negative(
+                f"{name} delay hours",
+                value,
+            )
 
     # -------------------------------------------------
-    # 5. Define decisions
+    # 5. DEFINE AVAILABLE DECISIONS
     # -------------------------------------------------
 
     options = {
         "Wait": {
-            "crude_price": crude_price
+            "crude_price": crude_price,
         },
 
         "Reroute": {
-            "crude_price": crude_price
+            "crude_price": crude_price,
         },
 
         "Switch Supplier": {
             "crude_price": (
-                crude_price + supplier_price_premium_per_barrel
-            )
-        }
+                crude_price
+                + supplier_price_premium_per_barrel
+            ),
+        },
     }
 
     if not reroute_available:
         options.pop("Reroute", None)
 
     # -------------------------------------------------
-    # 6. Calculate each decision
+    # 6. CALCULATE EACH DECISION
     # -------------------------------------------------
 
     results = {}
@@ -220,35 +314,35 @@ def compare_decisions(
 
         risk = risks[name]
 
-        validate_non_negative(f"{name} risk", risk)
-
-        if risk > 100:
-            raise ValueError("Risk cannot exceed 100%.")
-
         metrics = route_metrics[name]
 
-        distance = metrics["distance_km"]
-        transit_time = metrics["transit_time_hours"]
+        if "distance_km" not in metrics:
+            raise ValueError(
+                f"Missing distance for {name}."
+            )
 
-        validate_non_negative(
+        if "transit_time_hours" not in metrics:
+            raise ValueError(
+                f"Missing transit time for {name}."
+            )
+
+        distance = validate_non_negative(
             f"{name} route distance",
-            distance
+            metrics["distance_km"],
         )
 
-        validate_non_negative(
+        transit_time = validate_non_negative(
             f"{name} transit time",
-            transit_time
+            metrics["transit_time_hours"],
         )
 
-        delay_hours = delays[name]
-
-        validate_non_negative(
+        delay_hours = validate_non_negative(
             f"{name} delay hours",
-            delay_hours
+            delays[name],
         )
 
         # ---------------------------------------------
-        # A. Crude purchase cost
+        # A. CRUDE PURCHASE COST
         # ---------------------------------------------
 
         scenario_crude_price = data["crude_price"]
@@ -258,7 +352,7 @@ def compare_decisions(
         )
 
         # ---------------------------------------------
-        # B. Freight cost
+        # B. FREIGHT COST
         # ---------------------------------------------
 
         freight_cost = (
@@ -268,7 +362,7 @@ def compare_decisions(
         )
 
         # ---------------------------------------------
-        # C. Risk-adjusted insurance
+        # C. RISK-ADJUSTED INSURANCE
         # ---------------------------------------------
 
         base_insurance = (
@@ -280,10 +374,12 @@ def compare_decisions(
             1 + risk_loading_factor * risk / 100
         )
 
-        insurance_cost = base_insurance * risk_loading
+        insurance_cost = (
+            base_insurance * risk_loading
+        )
 
         # ---------------------------------------------
-        # D. Other charges
+        # D. OTHER CHARGES
         # ---------------------------------------------
 
         other_charges = (
@@ -291,7 +387,7 @@ def compare_decisions(
         )
 
         # ---------------------------------------------
-        # E. Delay cost
+        # E. DELAY COST
         # ---------------------------------------------
 
         delay_cost = (
@@ -300,7 +396,7 @@ def compare_decisions(
         )
 
         # ---------------------------------------------
-        # F. Calculate landed cost
+        # F. LANDED COST
         # ---------------------------------------------
 
         total_cost, cost_per_barrel = calculate_landed_cost(
@@ -309,11 +405,11 @@ def compare_decisions(
             freight_cost=freight_cost,
             insurance_cost=insurance_cost,
             other_charges=other_charges,
-            delay_cost=delay_cost
+            delay_cost=delay_cost,
         )
 
         # ---------------------------------------------
-        # G. Expected disruption cost
+        # G. EXPECTED DISRUPTION COST
         # ---------------------------------------------
 
         expected_risk_cost = (
@@ -321,7 +417,7 @@ def compare_decisions(
         )
 
         # ---------------------------------------------
-        # H. Risk-adjusted total cost
+        # H. RISK-ADJUSTED TOTAL COST
         # ---------------------------------------------
 
         risk_adjusted_total = (
@@ -333,7 +429,7 @@ def compare_decisions(
         )
 
         # ---------------------------------------------
-        # I. Store results
+        # I. STORE RESULTS
         # ---------------------------------------------
 
         results[name] = {
@@ -368,7 +464,7 @@ def compare_decisions(
 
             "freight_rate_per_barrel_km": freight_rate_per_barrel_km,
 
-            "insurance_rate_percent": insurance_rate_percent
+            "insurance_rate_percent": insurance_rate_percent,
         }
 
     return results
@@ -380,12 +476,26 @@ def compare_decisions(
 
 def get_best_decision(results):
 
-    if not results:
-        raise ValueError("No decisions are available.")
+    if not isinstance(results, dict) or not results:
+        raise ValueError(
+            "No decisions are available."
+        )
+
+    for option, data in results.items():
+
+        if "risk_adjusted_total" not in data:
+            raise ValueError(
+                f"Missing risk-adjusted cost for {option}."
+            )
+
+        validate_non_negative(
+            f"{option} risk-adjusted total",
+            data["risk_adjusted_total"],
+        )
 
     return min(
         results,
-        key=lambda option: results[option]["risk_adjusted_total"]
+        key=lambda option: results[option]["risk_adjusted_total"],
     )
 
 
@@ -397,10 +507,12 @@ if __name__ == "__main__":
 
     results = compare_decisions(
         barrels=100000,
-        crude_price=75
+        crude_price=75,
     )
 
-    print("\n========== CRUDECOMPASS ECONOMIC ENGINE ==========")
+    print(
+        "\n========== CRUDECOMPASS ECONOMIC ENGINE =========="
+    )
 
     for option, data in results.items():
 
@@ -436,7 +548,9 @@ if __name__ == "__main__":
             f"${data['total_cost']:,.2f}"
         )
 
-        print(f"Route Risk: {data['risk']:.2f}%")
+        print(
+            f"Route Risk: {data['risk']:.2f}%"
+        )
 
         print(
             f"Expected Disruption Cost: "
