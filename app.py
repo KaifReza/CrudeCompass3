@@ -1,6 +1,12 @@
 
 from pathlib import Path
+from datetime import datetime, timedelta, timezone
+import os
 import sqlite3
+import subprocess
+import sys
+import time
+import threading
 
 import pandas as pd
 import pydeck as pdk
@@ -9,9 +15,15 @@ import streamlit as st
 from economic_engine import compare_decisions
 from risk import calculate_route_weather_risk
 
+# Cross-platform file locking
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
 
 # ============================================================
-# FILE PATHS
+# PATHS AND CONFIGURATION
 # ============================================================
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -21,9 +33,16 @@ PORTS_FILE = BASE_DIR / "ports.csv"
 WAYPOINTS_FILE = BASE_DIR / "seeding_waypoints(3).csv"
 DATABASE_FILE = BASE_DIR / "sample.db"
 
+WEATHER_UPDATER = BASE_DIR / "stat_weather_data.py"
+WEATHER_LOCK_FILE = BASE_DIR / "weather_update.lock"
+WEATHER_TIMESTAMP_FILE = BASE_DIR / "weather_last_success.txt"
+WEATHER_STATUS_FILE = BASE_DIR / "weather_refresh_status.txt"
+
+WEATHER_REFRESH_INTERVAL = timedelta(hours=3)
+
 
 # ============================================================
-# PAGE CONFIGURATION
+# PAGE CONFIGURATION AND STYLING
 # ============================================================
 
 st.set_page_config(
@@ -33,11 +52,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-
-# ============================================================
-# CUSTOM STYLING
-# ============================================================
-
 st.markdown(
     """
     <style>
@@ -45,7 +59,8 @@ st.markdown(
         background: #EAF1F6;
     }
 
-    [data-testid="stSidebar"], [data-testid="stSidebar"] > div {
+    [data-testid="stSidebar"],
+    [data-testid="stSidebar"] > div {
         background: #102A43;
     }
 
@@ -120,8 +135,6 @@ def display_port(name):
 
 
 def safe_number(value, default=None):
-    """Convert a value to a finite float, or return default."""
-
     try:
         number = float(value)
 
@@ -135,14 +148,21 @@ def safe_number(value, default=None):
 
 
 def format_number(value, decimals=2, suffix=""):
-    """Safely format a numeric value for display."""
-
     number = safe_number(value)
 
     if number is None:
         return "Unavailable"
 
     return f"{number:,.{decimals}f}{suffix}"
+
+
+def get_route_options(origin_name, destination_name):
+    selected = ROUTES[
+        (ROUTES["origin_name"] == origin_name)
+        & (ROUTES["destination_name"] == destination_name)
+    ].copy()
+
+    return selected.sort_values(["route_type", "route_id"])
 
 
 def route_waypoints(route_id):
@@ -153,14 +173,232 @@ def route_waypoints(route_id):
     return points.sort_values("seq")
 
 
-def get_route_options(origin_name, destination_name):
-    selected = ROUTES[
-        (ROUTES["origin_name"] == origin_name)
-        & (ROUTES["destination_name"] == destination_name)
-    ].copy()
+# ============================================================
+# WEATHER DATA AUTOMATIC BACKGROUND REFRESH
+# ============================================================
 
-    return selected.sort_values(
-        ["route_type", "route_id"]
+def acquire_weather_lock(lock_file):
+
+    if os.name == "nt":
+
+        lock_file.seek(0, os.SEEK_END)
+
+        if lock_file.tell() == 0:
+            lock_file.write(b"0")
+            lock_file.flush()
+
+        lock_file.seek(0)
+
+        while True:
+            try:
+                msvcrt.locking(
+                    lock_file.fileno(),
+                    msvcrt.LK_LOCK,
+                    1,
+                )
+                return
+
+            except OSError:
+                time.sleep(1)
+
+    else:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+
+
+def release_weather_lock(lock_file):
+
+    if os.name == "nt":
+
+        lock_file.seek(0)
+
+        msvcrt.locking(
+            lock_file.fileno(),
+            msvcrt.LK_UNLCK,
+            1,
+        )
+
+    else:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def refresh_weather_if_needed():
+
+    if not WEATHER_UPDATER.exists():
+
+        st.caption(
+            "Weather updater is unavailable. "
+            "Previously stored weather data will be used."
+        )
+
+        return
+
+    if st.session_state.get("_weather_refresh_started", False):
+
+        status = ""
+
+        if WEATHER_STATUS_FILE.exists():
+
+            try:
+                status = WEATHER_STATUS_FILE.read_text(
+                    encoding="utf-8"
+                ).strip()
+
+            except OSError:
+                status = ""
+
+        if status == "running":
+
+            st.caption(
+                "Weather data is updating automatically in the background. "
+                "The dashboard remains available using stored records."
+            )
+
+        elif status.startswith("success:"):
+
+            st.caption(
+                "Weather data was refreshed automatically."
+            )
+
+        elif status.startswith("error:"):
+
+            st.caption(
+                "Automatic weather refresh was unsuccessful. "
+                "Previously stored weather data is being used."
+            )
+
+        return
+
+    st.session_state["_weather_refresh_started"] = True
+
+    def worker():
+
+        try:
+
+            with open(WEATHER_LOCK_FILE, "a+b") as lock_file:
+
+                acquire_weather_lock(lock_file)
+
+                try:
+
+                    last_success = None
+
+                    if WEATHER_TIMESTAMP_FILE.exists():
+
+                        try:
+
+                            last_success = datetime.fromisoformat(
+                                WEATHER_TIMESTAMP_FILE.read_text(
+                                    encoding="utf-8"
+                                ).strip()
+                            )
+
+                        except (ValueError, OSError):
+
+                            last_success = None
+
+                    now = datetime.now(timezone.utc)
+
+                    if (
+                        last_success is not None
+                        and last_success.tzinfo is None
+                    ):
+
+                        last_success = last_success.replace(
+                            tzinfo=timezone.utc
+                        )
+
+                    # Refresh at most once every three hours.
+
+                    if (
+                        last_success is not None
+                        and now - last_success < WEATHER_REFRESH_INTERVAL
+                    ):
+
+                        WEATHER_STATUS_FILE.write_text(
+                            "success:recent-cache",
+                            encoding="utf-8",
+                        )
+
+                        return
+
+                    WEATHER_STATUS_FILE.write_text(
+                        "running",
+                        encoding="utf-8",
+                    )
+
+                    result = subprocess.run(
+                        [
+                            sys.executable,
+                            str(WEATHER_UPDATER),
+                            "--all-routes",
+                            "--db",
+                            str(DATABASE_FILE),
+                        ],
+                        cwd=str(BASE_DIR),
+                        capture_output=True,
+                        text=True,
+                        timeout=20 * 60,
+                    )
+
+                    if result.returncode == 0:
+
+                        WEATHER_TIMESTAMP_FILE.write_text(
+                            datetime.now(timezone.utc).isoformat(),
+                            encoding="utf-8",
+                        )
+
+                        WEATHER_STATUS_FILE.write_text(
+                            "success:updated",
+                            encoding="utf-8",
+                        )
+
+                    else:
+
+                        details = (
+                            result.stderr
+                            or result.stdout
+                            or "Weather updater returned a non-zero exit code."
+                        )
+
+                        WEATHER_STATUS_FILE.write_text(
+                            "error:" + details[-3000:],
+                            encoding="utf-8",
+                        )
+
+                finally:
+
+                    release_weather_lock(lock_file)
+
+        except subprocess.TimeoutExpired:
+
+            WEATHER_STATUS_FILE.write_text(
+                "error:weather update timed out; stored records retained.",
+                encoding="utf-8",
+            )
+
+        except Exception as error:
+
+            try:
+
+                WEATHER_STATUS_FILE.write_text(
+                    f"error:{error}",
+                    encoding="utf-8",
+                )
+
+            except OSError:
+                pass
+
+    # Run the weather updater without blocking the dashboard.
+
+    threading.Thread(
+        target=worker,
+        name="CrudeCompassWeatherRefresh",
+        daemon=True,
+    ).start()
+
+    st.caption(
+        "Weather refresh starts automatically in the background. "
+        "The dashboard loads immediately using stored weather records."
     )
 
 
@@ -183,7 +421,7 @@ def load_data():
 
             raise FileNotFoundError(
                 f"{file_path.name} is missing. "
-                "Keep all three CSV files in the same folder as app.py."
+                "Keep all required CSV files in the same folder as app.py."
             )
 
     routes = pd.read_csv(ROUTES_FILE)
@@ -216,65 +454,73 @@ def load_data():
     }
 
     if not required_routes.issubset(routes.columns):
+
         raise ValueError(
             "routes_notes_updated.csv is missing required columns."
         )
 
     if not required_ports.issubset(ports.columns):
+
         raise ValueError(
             "ports.csv is missing required columns."
         )
 
     if not required_waypoints.issubset(waypoints.columns):
+
         raise ValueError(
             "seeding_waypoints(3).csv is missing required columns."
         )
 
-    routes["route_id"] = pd.to_numeric(
-        routes["route_id"], errors="raise"
-    ).astype(int)
+    for column in [
+        "route_id",
+        "origin_port_id",
+        "dest_port_id",
+    ]:
 
-    routes["origin_port_id"] = pd.to_numeric(
-        routes["origin_port_id"], errors="raise"
-    ).astype(int)
-
-    routes["dest_port_id"] = pd.to_numeric(
-        routes["dest_port_id"], errors="raise"
-    ).astype(int)
+        routes[column] = pd.to_numeric(
+            routes[column],
+            errors="raise",
+        ).astype(int)
 
     routes["distance_km"] = pd.to_numeric(
-        routes["distance_km"], errors="coerce"
+        routes["distance_km"],
+        errors="coerce",
     )
 
     ports["port_id"] = pd.to_numeric(
-        ports["port_id"], errors="raise"
+        ports["port_id"],
+        errors="raise",
     ).astype(int)
 
     ports["lat"] = pd.to_numeric(
-        ports["lat"], errors="coerce"
+        ports["lat"],
+        errors="coerce",
     )
 
     ports["lon"] = pd.to_numeric(
-        ports["lon"], errors="coerce"
+        ports["lon"],
+        errors="coerce",
     )
 
     waypoints["route_id"] = pd.to_numeric(
-        waypoints["route_id"], errors="raise"
+        waypoints["route_id"],
+        errors="raise",
     ).astype(int)
 
     waypoints["seq"] = pd.to_numeric(
-        waypoints["seq"], errors="raise"
+        waypoints["seq"],
+        errors="raise",
     ).astype(int)
 
     waypoints["lat"] = pd.to_numeric(
-        waypoints["lat"], errors="coerce"
+        waypoints["lat"],
+        errors="coerce",
     )
 
     waypoints["lon"] = pd.to_numeric(
-        waypoints["lon"], errors="coerce"
+        waypoints["lon"],
+        errors="coerce",
     )
-
-    # Match route IDs to port names.
 
     port_lookup = ports.set_index("port_id").to_dict("index")
 
@@ -304,8 +550,6 @@ def load_data():
         subset=["lat", "lon"]
     )
 
-    # Remove invalid geographic coordinates.
-
     waypoints = waypoints[
         waypoints["lat"].between(-90, 90)
         & waypoints["lon"].between(-180, 180)
@@ -322,25 +566,21 @@ def load_data():
 # LOAD SQLITE WEATHER DATABASE
 # ============================================================
 
-@st.cache_data(ttl=900)
+@st.cache_data(ttl=60)
 def load_risk_database():
 
     if not DATABASE_FILE.exists():
 
         raise FileNotFoundError(
             "sample.db is missing. "
-            "Place sample.db in the same folder as app.py."
+            "Place it in the same folder as app.py."
         )
 
     with sqlite3.connect(DATABASE_FILE) as conn:
 
         routes_df = pd.read_sql_query(
             """
-            SELECT
-                route_id,
-                name,
-                total_waypoints,
-                total_distance_km
+            SELECT route_id, name, total_waypoints, total_distance_km
             FROM routes
             """,
             conn,
@@ -348,13 +588,7 @@ def load_risk_database():
 
         waypoints_df = pd.read_sql_query(
             """
-            SELECT
-                point_id,
-                route_id,
-                seq,
-                lat,
-                lon,
-                cum_km
+            SELECT point_id, route_id, seq, lat, lon, cum_km
             FROM waypoints
             """,
             conn,
@@ -362,14 +596,9 @@ def load_risk_database():
 
         weather_df = pd.read_sql_query(
             """
-            SELECT
-                point_id,
-                timestamp,
-                wave_height_m,
-                wave_period_s,
-                ocean_current_speed_kmph,
-                ocean_current_direction_deg,
-                visibility_m
+            SELECT point_id, timestamp, wave_height_m, wave_period_s,
+                   ocean_current_speed_kmph,
+                   ocean_current_direction_deg, visibility_m
             FROM waypoint_weather
             """,
             conn,
@@ -399,30 +628,41 @@ def load_risk_database():
     }
 
     if not required_routes.issubset(routes_df.columns):
-        raise ValueError("Invalid routes table in sample.db.")
+
+        raise ValueError(
+            "Invalid routes table in sample.db."
+        )
 
     if not required_waypoints.issubset(waypoints_df.columns):
-        raise ValueError("Invalid waypoints table in sample.db.")
+
+        raise ValueError(
+            "Invalid waypoints table in sample.db."
+        )
 
     if not required_weather.issubset(weather_df.columns):
-        raise ValueError("Invalid waypoint_weather table in sample.db.")
 
-    # Ensure consistent numeric route and waypoint IDs.
+        raise ValueError(
+            "Invalid waypoint_weather table in sample.db."
+        )
 
     routes_df["route_id"] = pd.to_numeric(
-        routes_df["route_id"], errors="coerce"
+        routes_df["route_id"],
+        errors="coerce",
     )
 
     waypoints_df["route_id"] = pd.to_numeric(
-        waypoints_df["route_id"], errors="coerce"
+        waypoints_df["route_id"],
+        errors="coerce",
     )
 
     waypoints_df["point_id"] = pd.to_numeric(
-        waypoints_df["point_id"], errors="coerce"
+        waypoints_df["point_id"],
+        errors="coerce",
     )
 
     weather_df["point_id"] = pd.to_numeric(
-        weather_df["point_id"], errors="coerce"
+        weather_df["point_id"],
+        errors="coerce",
     )
 
     routes_df = routes_df.dropna(
@@ -438,16 +678,14 @@ def load_risk_database():
     )
 
     routes_df["route_id"] = routes_df["route_id"].astype(int)
+
     waypoints_df["route_id"] = waypoints_df["route_id"].astype(int)
     waypoints_df["point_id"] = waypoints_df["point_id"].astype(int)
-    weather_df["point_id"] = weather_df["point_id"].astype(int)
 
-    # The risk engine accepts route_type as an optional field.
+    weather_df["point_id"] = weather_df["point_id"].astype(int)
 
     if "route_type" not in routes_df.columns:
         routes_df["route_type"] = ""
-
-    # Convert timestamps to UTC-aware datetime values.
 
     weather_df["timestamp"] = pd.to_datetime(
         weather_df["timestamp"],
@@ -455,9 +693,7 @@ def load_risk_database():
         utc=True,
     )
 
-    # Convert weather measurements to numeric values.
-
-    numeric_weather_columns = [
+    numeric_columns = [
         "wave_height_m",
         "wave_period_s",
         "ocean_current_speed_kmph",
@@ -465,14 +701,12 @@ def load_risk_database():
         "visibility_m",
     ]
 
-    for column in numeric_weather_columns:
+    for column in numeric_columns:
 
         weather_df[column] = pd.to_numeric(
             weather_df[column],
             errors="coerce",
         )
-
-    # Remove records with invalid timestamps.
 
     weather_df = weather_df.dropna(
         subset=["timestamp"]
@@ -505,29 +739,31 @@ except Exception as error:
     st.stop()
 
 
+# Start automatic weather update only after reading existing records.
+# This prevents the updater from blocking the initial database read.
+
+refresh_weather_if_needed()
+
+
 # ============================================================
-# DATABASE-BACKED ROUTE RISK
+# WEATHER RISK ANALYSIS
 # ============================================================
 
 def calculate_selected_route_risk(route_id):
 
-    result = calculate_route_weather_risk(
+    return calculate_route_weather_risk(
         int(route_id),
         DB_ROUTES,
         DB_WAYPOINTS,
         DB_WEATHER,
     )
 
-    return result
-
-
-# ============================================================
-# WEATHER AND RISK DISPLAY
-# ============================================================
 
 def render_route_risk(route_id):
 
-    st.subheader("Route Risk & Weather Intelligence")
+    st.subheader(
+        "Route Risk & Weather Intelligence"
+    )
 
     try:
 
@@ -536,7 +772,7 @@ def render_route_risk(route_id):
     except Exception as error:
 
         st.error(
-            f"Could not calculate weather risk for this route: {error}"
+            f"Could not calculate weather risk: {error}"
         )
 
         return
@@ -546,13 +782,17 @@ def render_route_risk(route_id):
         0.0,
     )
 
-    evaluated = safe_number(
-        result.get("waypoints_evaluated"),
-        0,
+    evaluated = int(
+        safe_number(
+            result.get("waypoints_evaluated"),
+            0,
+        )
     )
 
-    coverage = max(0.0, min(100.0, coverage))
-    evaluated = int(evaluated)
+    coverage = max(
+        0.0,
+        min(100.0, coverage),
+    )
 
     risk_score = safe_number(
         result.get("weather_risk_score")
@@ -562,11 +802,9 @@ def render_route_risk(route_id):
         result.get("risk_level", "UNKNOWN")
     ).upper()
 
-    # --------------------------------------------------------
-    # WEATHER COVERAGE
-    # --------------------------------------------------------
-
-    st.markdown("#### Weather Data Coverage")
+    st.markdown(
+        "#### Weather Data Coverage"
+    )
 
     total_waypoints = len(
         DB_WAYPOINTS[
@@ -591,7 +829,9 @@ def render_route_risk(route_id):
         f"{total_waypoints:,}",
     )
 
-    st.progress(coverage / 100)
+    st.progress(
+        coverage / 100
+    )
 
     if coverage <= 0 or evaluated == 0:
 
@@ -603,10 +843,9 @@ def render_route_risk(route_id):
     elif coverage < 100:
 
         st.warning(
-            f"Weather observations cover only {coverage:.1f}% "
-            "of this route. The risk score applies to evaluated "
-            "waypoints and should not be treated as a complete "
-            "voyage-wide assessment."
+            f"Weather observations cover only {coverage:.1f}% of this route. "
+            "The score applies only to evaluated waypoints and is not a "
+            "complete voyage-wide assessment."
         )
 
     else:
@@ -615,11 +854,9 @@ def render_route_risk(route_id):
             "Weather observations are available for all route waypoints."
         )
 
-    # --------------------------------------------------------
-    # RISK SCORE
-    # --------------------------------------------------------
-
-    st.markdown("#### Calculated Weather Risk")
+    st.markdown(
+        "#### Calculated Weather Risk"
+    )
 
     if (
         risk_score is None
@@ -628,8 +865,8 @@ def render_route_risk(route_id):
     ):
 
         st.info(
-            "A reliable weather risk score cannot be calculated "
-            "because usable weather coverage is unavailable."
+            "A reliable weather risk score cannot be calculated because "
+            "usable weather coverage is unavailable."
         )
 
     else:
@@ -651,10 +888,6 @@ def render_route_risk(route_id):
             "It is NOT a probability or percentage of an incident."
         )
 
-    # --------------------------------------------------------
-    # PREPARE ROUTE WEATHER RECORDS
-    # --------------------------------------------------------
-
     route_points = DB_WAYPOINTS[
         DB_WAYPOINTS["route_id"] == int(route_id)
     ]
@@ -665,15 +898,13 @@ def render_route_risk(route_id):
         DB_WEATHER["point_id"].isin(point_ids)
     ].copy()
 
-    # --------------------------------------------------------
-    # RISK COMPONENTS
-    # --------------------------------------------------------
-
     if evaluated > 0:
 
-        st.markdown("#### Risk Component Scores")
+        st.markdown(
+            "#### Risk Component Scores"
+        )
 
-        component_definitions = [
+        components = [
             ("wave_height_risk", "Wave Height Risk"),
             ("wave_steepness_risk", "Wave Steepness Risk"),
             ("current_risk", "Ocean Current Risk"),
@@ -684,23 +915,17 @@ def render_route_risk(route_id):
 
         for column, (key, label) in zip(
             component_cols,
-            component_definitions,
+            components,
         ):
-
-            value = safe_number(
-                result.get(key)
-            )
 
             column.metric(
                 label,
-                format_number(value),
+                format_number(result.get(key)),
             )
 
-        # ----------------------------------------------------
-        # ACTUAL WEATHER MEASUREMENTS
-        # ----------------------------------------------------
-
-        st.markdown("#### Stored Sea Conditions")
+        st.markdown(
+            "#### Stored Sea Conditions"
+        )
 
         weather_cols = st.columns(4)
 
@@ -726,20 +951,16 @@ def render_route_risk(route_id):
 
         weather_cols[2].metric(
             "Minimum Visibility",
-            (
-                f"{min_visibility / 1000:.2f} km"
-                if min_visibility is not None
-                else "Unavailable"
-            ),
+            f"{min_visibility / 1000:.2f} km"
+            if min_visibility is not None
+            else "Unavailable",
         )
 
-        min_period = None
-
-        if not route_weather.empty:
-
-            min_period = safe_number(
-                route_weather["wave_period_s"].min()
-            )
+        min_period = (
+            safe_number(route_weather["wave_period_s"].min())
+            if not route_weather.empty
+            else None
+        )
 
         weather_cols[3].metric(
             "Minimum Wave Period",
@@ -749,13 +970,7 @@ def render_route_risk(route_id):
             ),
         )
 
-        # ----------------------------------------------------
-        # WEATHER DATA TIMESTAMP
-        # ----------------------------------------------------
-
-        valid_timestamps = route_weather[
-            "timestamp"
-        ].dropna()
+        valid_timestamps = route_weather["timestamp"].dropna()
 
         if not valid_timestamps.empty:
 
@@ -764,22 +979,19 @@ def render_route_risk(route_id):
 
             st.caption(
                 "Stored weather record period: "
-                f"{first_record.strftime('%d %b %Y, %H:%M UTC')} "
-                "to "
+                f"{first_record.strftime('%d %b %Y, %H:%M UTC')} to "
                 f"{last_record.strftime('%d %b %Y, %H:%M UTC')}"
             )
 
         st.caption(
-            "Sea-condition values are calculated from stored "
-            "weather records associated with this route's waypoint IDs. "
-            "They are not guaranteed live observations."
+            "Sea-condition values are calculated from stored weather records "
+            "associated with this route's waypoint IDs. They are not "
+            "guaranteed live observations."
         )
 
-        # ----------------------------------------------------
-        # WEATHER DATA TABLE
-        # ----------------------------------------------------
-
-        with st.expander("View stored weather records"):
+        with st.expander(
+            "View stored weather records"
+        ):
 
             display_columns = [
                 "point_id",
@@ -822,16 +1034,21 @@ def render_route_risk(route_id):
 # ROUTE MAP
 # ============================================================
 
-def build_route_map(route, origin_port, destination_port):
+def build_route_map(
+    route,
+    origin_port,
+    destination_port,
+):
 
-    points = route_waypoints(route["route_id"])
+    points = route_waypoints(
+        route["route_id"]
+    )
 
     if len(points) < 2:
 
         st.warning(
-            "No waypoint path is available for this route in the "
-            "supplied waypoint CSV. The map will not draw an artificial "
-            "straight-line replacement."
+            "No waypoint path is available for this route in the supplied "
+            "waypoint CSV. The map will not draw an artificial straight line."
         )
 
         return
@@ -847,7 +1064,10 @@ def build_route_map(route, origin_port, destination_port):
             {
                 "path": path,
                 "route_name": route["name"],
-                "distance": safe_number(route["distance_km"], 0),
+                "distance": safe_number(
+                    route["distance_km"],
+                    0,
+                ),
                 "route_type": route["route_type"],
             }
         ],
@@ -900,11 +1120,21 @@ def build_route_map(route, origin_port, destination_port):
         pickable=True,
     )
 
-    min_lon = min(point[0] for point in path)
-    max_lon = max(point[0] for point in path)
+    min_lon = min(
+        point[0] for point in path
+    )
 
-    min_lat = min(point[1] for point in path)
-    max_lat = max(point[1] for point in path)
+    max_lon = max(
+        point[0] for point in path
+    )
+
+    min_lat = min(
+        point[1] for point in path
+    )
+
+    max_lat = max(
+        point[1] for point in path
+    )
 
     span = max(
         max_lon - min_lon,
@@ -913,10 +1143,13 @@ def build_route_map(route, origin_port, destination_port):
 
     if span < 8:
         zoom = 5
+
     elif span < 20:
         zoom = 4
+
     elif span < 45:
         zoom = 3
+
     else:
         zoom = 2
 
@@ -957,17 +1190,27 @@ def build_route_map(route, origin_port, destination_port):
 
 def render_economic_simulator():
 
-    st.header("Risk-Adjusted Economic Decision Simulator")
+    st.header(
+        "Risk-Adjusted Economic Decision Simulator"
+    )
 
     st.caption(
-        "The route CSVs contain route distances and route notes, "
-        "but do not contain verified route transit times or live "
-        "economic inputs. Enter your assumptions below."
+        "The route CSVs contain route distances and notes, but do not "
+        "contain verified transit times or live economic inputs. "
+        "Enter your assumptions below."
     )
 
     origin_names = sorted(
-        ROUTES["origin_name"].unique()
+        ROUTES["origin_name"].dropna().unique().tolist()
     )
+
+    if not origin_names:
+
+        st.warning(
+            "No origin routes are available in the route dataset."
+        )
+
+        return
 
     c1, c2 = st.columns(2)
 
@@ -984,8 +1227,16 @@ def render_economic_simulator():
         ROUTES.loc[
             ROUTES["origin_name"] == origin,
             "destination_name",
-        ].unique()
+        ].dropna().unique().tolist()
     )
+
+    if not valid_destinations:
+
+        st.warning(
+            "No destinations are listed for this origin."
+        )
+
+        return
 
     with c2:
 
@@ -1011,8 +1262,8 @@ def render_economic_simulator():
 
     labels = {
         int(row.route_id): (
-            f"{str(row.route_type).title()} route "
-            f"— {float(row.distance_km):,.1f} km"
+            f"{str(row.route_type).title()} route — "
+            f"{float(row.distance_km):,.1f} km"
         )
         for row in choices.itertuples()
     }
@@ -1059,11 +1310,9 @@ def render_economic_simulator():
         choices["route_id"] == alternative_id
     ].iloc[0]
 
-    # --------------------------------------------------------
-    # SHIPMENT ASSUMPTIONS
-    # --------------------------------------------------------
-
-    st.subheader("Shipment Assumptions")
+    st.subheader(
+        "Shipment Assumptions"
+    )
 
     col1, col2, col3 = st.columns(3)
 
@@ -1116,16 +1365,14 @@ def render_economic_simulator():
             step=0.5,
         )
 
-    # --------------------------------------------------------
-    # RISK AND TRANSIT TIME
-    # --------------------------------------------------------
-
-    st.subheader("Risk and Transit-Time Assumptions")
+    st.subheader(
+        "Risk and Transit-Time Assumptions"
+    )
 
     st.caption(
-        "These are manually entered scenario assumptions. "
-        "The database weather risk index is a different measurement "
-        "and is not automatically converted into a probability."
+        "These are manually entered scenario assumptions. The database "
+        "weather risk index is a different measurement and is not "
+        "automatically converted into a probability."
     )
 
     risk_cols = st.columns(3)
@@ -1183,11 +1430,9 @@ def render_economic_simulator():
             step=1.0,
         )
 
-    # --------------------------------------------------------
-    # COST AND DELAY ASSUMPTIONS
-    # --------------------------------------------------------
-
-    st.subheader("Cost and Delay Assumptions")
+    st.subheader(
+        "Cost and Delay Assumptions"
+    )
 
     cost_cols = st.columns(3)
 
@@ -1240,10 +1485,6 @@ def render_economic_simulator():
             step=2.0,
         )
 
-    # --------------------------------------------------------
-    # CALCULATE ECONOMIC DECISIONS
-    # --------------------------------------------------------
-
     if st.button(
         "Calculate Economic Decisions",
         type="primary",
@@ -1262,7 +1503,6 @@ def render_economic_simulator():
                 ),
                 "transit_time_hours": float(wait_time),
             },
-
             "Switch Supplier": {
                 "distance_km": float(
                     current_route["distance_km"]
@@ -1314,9 +1554,7 @@ def render_economic_simulator():
                 f"Could not calculate decisions: {error}"
             )
 
-    # --------------------------------------------------------
-    # DISPLAY RESULTS
-    # --------------------------------------------------------
+            return
 
     results = st.session_state.get(
         "economic_results"
@@ -1325,9 +1563,13 @@ def render_economic_simulator():
     if not results:
         return
 
-    st.subheader("Decision Comparison")
+    st.subheader(
+        "Decision Comparison"
+    )
 
-    result_cols = st.columns(len(results))
+    result_cols = st.columns(
+        max(1, len(results))
+    )
 
     for col, (option, data) in zip(
         result_cols,
@@ -1336,7 +1578,9 @@ def render_economic_simulator():
 
         with col:
 
-            st.markdown(f"#### {option}")
+            st.markdown(
+                f"#### {option}"
+            )
 
             st.metric(
                 "Landed cost / barrel",
@@ -1353,7 +1597,7 @@ def render_economic_simulator():
             )
 
             st.write(
-                f'**Expected disruption cost:** '
+                "**Expected disruption cost:** "
                 f'${data["expected_risk_cost"]:,.2f}'
             )
 
@@ -1364,7 +1608,9 @@ def render_economic_simulator():
 
     best_data = results[best_option]
 
-    st.subheader("Recommendation")
+    st.subheader(
+        "Recommendation"
+    )
 
     st.success(
         f"Lowest estimated risk-adjusted cost: {best_option}"
@@ -1392,9 +1638,11 @@ st.markdown(
         <div class="main-header-label">
             MARITIME INTELLIGENCE PLATFORM
         </div>
+
         <div class="main-header-title">
             CrudeCompass
         </div>
+
         <div class="main-header-subtitle">
             Oil Shipping Route Optimizer & Economic Decision Platform
         </div>
@@ -1410,7 +1658,9 @@ st.markdown(
 
 with st.sidebar:
 
-    st.markdown("## 🧭 Navigation")
+    st.markdown(
+        "## 🧭 Navigation"
+    )
 
     page = st.radio(
         "Dashboard section",
@@ -1437,13 +1687,24 @@ with st.sidebar:
 
 if page == "Route Dashboard":
 
-    st.header("Global Shipping Route Dashboard")
-
-    port_names = (
-        PORTS.sort_values("name")["name"]
-        .astype(str)
-        .tolist()
+    st.header(
+        "Global Shipping Route Dashboard"
     )
+
+    # Only ports with outgoing routes are shown as origins.
+    # Destination-only ports such as Kandla will not appear here.
+
+    port_names = sorted(
+        ROUTES["origin_name"].dropna().astype(str).unique().tolist()
+    )
+
+    if not port_names:
+
+        st.error(
+            "No origin ports were found in the route dataset."
+        )
+
+        st.stop()
 
     left, right = st.columns(2)
 
@@ -1460,13 +1721,14 @@ if page == "Route Dashboard":
             port_names,
             index=default_origin_index,
             format_func=display_port,
+            key="dashboard_origin",
         )
 
     destination_options = sorted(
         ROUTES.loc[
             ROUTES["origin_name"] == origin,
             "destination_name",
-        ].unique()
+        ].dropna().astype(str).unique().tolist()
     )
 
     if not destination_options:
@@ -1488,10 +1750,9 @@ if page == "Route Dashboard":
         destination = st.selectbox(
             "Destination port",
             destination_options,
-            index=destination_options.index(
-                default_destination
-            ),
+            index=destination_options.index(default_destination),
             format_func=display_port,
+            key="dashboard_destination",
         )
 
     options = get_route_options(
@@ -1528,27 +1789,36 @@ if page == "Route Dashboard":
         options["route_id"] == selected_route_id
     ].iloc[0]
 
-    origin_port = PORTS[
+    origin_match = PORTS[
         PORTS["port_id"] == int(
             selected["origin_port_id"]
         )
-    ].iloc[0]
+    ]
 
-    destination_port = PORTS[
+    destination_match = PORTS[
         PORTS["port_id"] == int(
             selected["dest_port_id"]
         )
-    ].iloc[0]
+    ]
+
+    if origin_match.empty or destination_match.empty:
+
+        st.error(
+            "Origin or destination port coordinates are missing."
+        )
+
+        st.stop()
+
+    origin_port = origin_match.iloc[0]
+    destination_port = destination_match.iloc[0]
 
     point_count = len(
         route_waypoints(selected_route_id)
     )
 
-    # --------------------------------------------------------
-    # SELECTED ROUTE INFORMATION
-    # --------------------------------------------------------
-
-    st.subheader("Selected Route")
+    st.subheader(
+        "Selected Route"
+    )
 
     st.write(
         f"**{display_port(origin)} → "
@@ -1583,11 +1853,11 @@ if page == "Route Dashboard":
             f"Route note: {note}"
         )
 
-    # --------------------------------------------------------
     # ROUTE MAP
-    # --------------------------------------------------------
 
-    st.subheader("Maritime Route Map")
+    st.subheader(
+        "Maritime Route Map"
+    )
 
     build_route_map(
         selected,
@@ -1595,19 +1865,17 @@ if page == "Route Dashboard":
         destination_port,
     )
 
-    # --------------------------------------------------------
-    # DATABASE WEATHER RISK
-    # --------------------------------------------------------
+    # WEATHER RISK INTELLIGENCE
 
     render_route_risk(
         selected_route_id
     )
 
-    # --------------------------------------------------------
-    # ROUTE COMPARISON TABLE
-    # --------------------------------------------------------
+    # ROUTE COMPARISON
 
-    st.subheader("Routes for This Port Pair")
+    st.subheader(
+        "Routes for This Port Pair"
+    )
 
     comparison = options.copy()
 

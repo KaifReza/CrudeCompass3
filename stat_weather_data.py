@@ -2,6 +2,7 @@
 import argparse
 import sqlite3
 import requests
+import time
 
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -114,29 +115,67 @@ def parse_api_datetime(value):
 # 4. OPEN-METEO API HELPERS
 # ==============================================================================
 
-def request_weather_data(
-    session,
-    url,
-    params
-):
-    """Send an API request and validate its response."""
 
-    response = session.get(
-        url,
-        params=params,
-        timeout=(10, 60)
-    )
+def request_weather_data(session, url, params):
+    """Send an API request with retry handling and response timing."""
 
-    response.raise_for_status()
+    api_name = "Marine API" if "marine-api" in url else "Forecast API"
+    start_time = time.perf_counter()
 
-    data = response.json()
+    max_retries = 4
 
-    if isinstance(data, dict) and data.get("error"):
-        raise RuntimeError(
-            f"Open-Meteo API error: {data.get('reason', data)}"
-        )
+    try:
+        for attempt in range(max_retries + 1):
+            try:
+                response = session.get(
+                    url,
+                    params=params,
+                    timeout=(10, 60)
+                )
 
-    return data
+                if response.status_code == 429:
+                    if attempt == max_retries:
+                        response.raise_for_status()
+
+                    retry_after = response.headers.get("Retry-After")
+
+                    if retry_after:
+                        try:
+                            wait_time = float(retry_after)
+                        except ValueError:
+                            wait_time = 30 * (2 ** attempt)
+                    else:
+                        wait_time = 30 * (2 ** attempt)
+
+                    wait_time = min(wait_time, 120)
+
+                    print(
+                        f"    {api_name}: Rate limited (429). "
+                        f"Retrying in {wait_time:.0f} seconds "
+                        f"(attempt {attempt + 1}/{max_retries})..."
+                    )
+
+                    time.sleep(wait_time)
+                    continue
+
+                response.raise_for_status()
+
+                data = response.json()
+
+                if isinstance(data, dict) and data.get("error"):
+                    raise RuntimeError(
+                        f"Open-Meteo API error: {data.get('reason', data)}"
+                    )
+
+                return data
+
+            except requests.exceptions.RequestException:
+                raise
+
+    finally:
+        elapsed = time.perf_counter() - start_time
+        print(f"    {api_name} response time: {elapsed:.2f} seconds")
+
 
 
 def normalize_api_response(data):
@@ -507,6 +546,7 @@ def save_weather_to_database(
         return 0
 
     rows = list(rows_to_write.values())
+    db_start_time = time.perf_counter()
 
     with sqlite3.connect(
         db_path,
@@ -548,6 +588,11 @@ def save_weather_to_database(
         f"{len(rows)} weather records."
     )
 
+    print(
+        f"Route {route_id}: Database save time: "
+        f"{time.perf_counter() - db_start_time:.2f} seconds"
+    )
+ 
     return len(rows)
 
 
@@ -688,11 +733,19 @@ def main():
     print(f"Routes selected: {route_ids}")
     print(f"Batch size: {args.batch_size}")
 
-    update_routes(
+    summary = update_routes(
         route_ids=route_ids,
         db_path=args.db,
         batch_size=args.batch_size
     )
+
+    if summary["failed_routes"]:
+        raise SystemExit(1)
+
+    if summary["routes_completed"] != summary["routes_attempted"]:
+        raise SystemExit(1)
+
+    print("\nAll selected routes updated successfully.")
 
 
 if __name__ == "__main__":
