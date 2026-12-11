@@ -1632,25 +1632,14 @@ def render_economic_simulator():
 # HEADER
 # ============================================================
 
-st.markdown(
-    """
-    <div class="main-header">
-        <div class="main-header-label">
-            MARITIME INTELLIGENCE PLATFORM
-        </div>
-
-        <div class="main-header-title">
-            CrudeCompass
-        </div>
-
-        <div class="main-header-subtitle">
-            Oil Shipping Route Optimizer & Economic Decision Platform
-        </div>
+st.markdown("""
+<div class="main-header">
+    <div class="main-header-title">CrudeCompass</div>
+    <div class="main-header-subtitle">
+        Oil Shipping Route Optimizer & Economic Decision Platform
     </div>
-    """,
-    unsafe_allow_html=True,
-)
-
+</div>
+""", unsafe_allow_html=True)
 
 # ============================================================
 # SIDEBAR NAVIGATION
