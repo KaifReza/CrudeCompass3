@@ -1,4 +1,5 @@
 
+from streamlit_autorefresh import st_autorefresh
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
 import os
@@ -40,6 +41,10 @@ WEATHER_STATUS_FILE = BASE_DIR / "weather_refresh_status.txt"
 
 WEATHER_REFRESH_INTERVAL = timedelta(hours=3)
 
+# Track the background weather updater across Streamlit reruns
+_weather_thread = None
+_weather_thread_guard = threading.Lock()
+
 
 # ============================================================
 # PAGE CONFIGURATION AND STYLING
@@ -50,6 +55,12 @@ st.set_page_config(
     page_icon="🛢️",
     layout="wide",
     initial_sidebar_state="expanded",
+)
+
+# Automatically refresh the dashboard every 5 minutes
+st_autorefresh(
+    interval=5 * 60 * 1000,
+    key="crudecompass_auto_refresh"
 )
 
 st.markdown(
@@ -221,79 +232,33 @@ def release_weather_lock(lock_file):
         fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
+
 def refresh_weather_if_needed():
+    global _weather_thread
 
     if not WEATHER_UPDATER.exists():
-
         st.caption(
             "Weather updater is unavailable. "
             "Previously stored weather data will be used."
         )
-
         return
-
-    if st.session_state.get("_weather_refresh_started", False):
-
-        status = ""
-
-        if WEATHER_STATUS_FILE.exists():
-
-            try:
-                status = WEATHER_STATUS_FILE.read_text(
-                    encoding="utf-8"
-                ).strip()
-
-            except OSError:
-                status = ""
-
-        if status == "running":
-
-            st.caption(
-                "Weather data is updating automatically in the background. "
-                "The dashboard remains available using stored records."
-            )
-
-        elif status.startswith("success:"):
-
-            st.caption(
-                "Weather data was refreshed automatically."
-            )
-
-        elif status.startswith("error:"):
-
-            st.caption(
-                "Automatic weather refresh was unsuccessful. "
-                "Previously stored weather data is being used."
-            )
-
-        return
-
-    st.session_state["_weather_refresh_started"] = True
 
     def worker():
-
         try:
-
             with open(WEATHER_LOCK_FILE, "a+b") as lock_file:
-
                 acquire_weather_lock(lock_file)
 
                 try:
-
                     last_success = None
 
                     if WEATHER_TIMESTAMP_FILE.exists():
-
                         try:
-
                             last_success = datetime.fromisoformat(
                                 WEATHER_TIMESTAMP_FILE.read_text(
                                     encoding="utf-8"
                                 ).strip()
                             )
-
                         except (ValueError, OSError):
-
                             last_success = None
 
                     now = datetime.now(timezone.utc)
@@ -302,23 +267,20 @@ def refresh_weather_if_needed():
                         last_success is not None
                         and last_success.tzinfo is None
                     ):
-
                         last_success = last_success.replace(
                             tzinfo=timezone.utc
                         )
 
-                    # Refresh at most once every three hours.
-
+                    # Do not update again if the last update
+                    # was successful within the previous 3 hours.
                     if (
                         last_success is not None
                         and now - last_success < WEATHER_REFRESH_INTERVAL
                     ):
-
                         WEATHER_STATUS_FILE.write_text(
                             "success:recent-cache",
                             encoding="utf-8",
                         )
-
                         return
 
                     WEATHER_STATUS_FILE.write_text(
@@ -341,7 +303,6 @@ def refresh_weather_if_needed():
                     )
 
                     if result.returncode == 0:
-
                         WEATHER_TIMESTAMP_FILE.write_text(
                             datetime.now(timezone.utc).isoformat(),
                             encoding="utf-8",
@@ -353,7 +314,6 @@ def refresh_weather_if_needed():
                         )
 
                     else:
-
                         details = (
                             result.stderr
                             or result.stdout
@@ -366,40 +326,69 @@ def refresh_weather_if_needed():
                         )
 
                 finally:
-
                     release_weather_lock(lock_file)
 
         except subprocess.TimeoutExpired:
-
             WEATHER_STATUS_FILE.write_text(
                 "error:weather update timed out; stored records retained.",
                 encoding="utf-8",
             )
 
         except Exception as error:
-
             try:
-
                 WEATHER_STATUS_FILE.write_text(
                     f"error:{error}",
                     encoding="utf-8",
                 )
-
             except OSError:
                 pass
 
-    # Run the weather updater without blocking the dashboard.
+    # Prevent multiple updater threads during Streamlit reruns.
+    with _weather_thread_guard:
+        if (
+            _weather_thread is None
+            or not _weather_thread.is_alive()
+        ):
+            _weather_thread = threading.Thread(
+                target=worker,
+                name="CrudeCompassWeatherRefresh",
+                daemon=True,
+            )
+            _weather_thread.start()
 
-    threading.Thread(
-        target=worker,
-        name="CrudeCompassWeatherRefresh",
-        daemon=True,
-    ).start()
+    # Display the current updater status.
+    status = ""
 
-    st.caption(
-        "Weather refresh starts automatically in the background. "
-        "The dashboard loads immediately using stored weather records."
-    )
+    if WEATHER_STATUS_FILE.exists():
+        try:
+            status = WEATHER_STATUS_FILE.read_text(
+                encoding="utf-8"
+            ).strip()
+        except OSError:
+            status = ""
+
+    if status == "running":
+        st.caption(
+            "Weather data is updating automatically in the background. "
+            "The dashboard remains available using stored records."
+        )
+
+    elif status.startswith("success:"):
+        st.caption(
+            "Weather data is up to date or was refreshed successfully."
+        )
+
+    elif status.startswith("error:"):
+        st.caption(
+            "Automatic weather refresh was unsuccessful. "
+            "Previously stored weather data is being used."
+        )
+
+    else:
+        st.caption(
+            "Weather refresh starts automatically in the background."
+        )
+
 
 
 # ============================================================
@@ -970,12 +959,25 @@ def render_route_risk(route_id):
             ),
         )
 
-        valid_timestamps = route_weather["timestamp"].dropna()
+        valid_timestamps = pd.to_datetime(
+            route_weather["timestamp"],
+            errors="coerce",
+            utc=True
+        ).dropna()
 
         if not valid_timestamps.empty:
 
             first_record = valid_timestamps.min()
             last_record = valid_timestamps.max()
+
+            current_utc = pd.Timestamp.now(tz="UTC")
+            forecast_end = current_utc + pd.Timedelta(days=8)
+
+            st.caption(
+                "Expected forecast window: "
+                f"{current_utc.strftime('%d %b %Y, %H:%M UTC')} to "
+                f"{forecast_end.strftime('%d %b %Y, %H:%M UTC')}"
+            )
 
             st.caption(
                 "Stored weather record period: "
