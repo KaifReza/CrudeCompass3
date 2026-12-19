@@ -15,6 +15,9 @@ import streamlit as st
 
 from economic_engine import compare_decisions
 from risk import calculate_route_weather_risk
+from route_optimizer import optimize_route_candidates, RouteOptimizerError
+from route_economics import evaluate_route_economics
+from crudecompass_pdf import build_crudecompass_pdf
 
 # Cross-platform file locking
 if os.name == "nt":
@@ -1630,6 +1633,510 @@ def render_economic_simulator():
     )
 
 
+
+
+# ============================================================
+# INTEGRATED ROUTE OPTIMIZER
+# ============================================================
+
+def render_integrated_optimizer():
+
+    st.header("Integrated Route Optimizer")
+
+    st.caption(
+        "Compare complete base and Cape voyage alternatives using the "
+        "C++ route optimizer, stored weather-risk analysis, and estimated "
+        "landed costs. Weather scores are not incident probabilities."
+    )
+
+    origin_names = sorted(
+        ROUTES["origin_name"].dropna().astype(str).unique().tolist()
+    )
+
+    if not origin_names:
+        st.warning("No supplier origins are available.")
+        return
+
+    c1, c2 = st.columns(2)
+
+    with c1:
+        origin = st.selectbox(
+            "Supplier / Origin",
+            origin_names,
+            key="integrated_origin",
+            format_func=display_port,
+        )
+
+    origin_rows = ROUTES[
+        ROUTES["origin_name"] == origin
+    ]
+
+    destination_names = sorted(
+        origin_rows["destination_name"].dropna().astype(str).unique().tolist()
+    )
+
+    if not destination_names:
+        st.warning("No destinations are available for this supplier.")
+        return
+
+    with c2:
+        destination = st.selectbox(
+            "Indian destination",
+            destination_names,
+            key="integrated_destination",
+            format_func=display_port,
+        )
+
+    options = get_route_options(origin, destination)
+
+    if options.empty:
+        st.warning("No complete route alternatives were found.")
+        return
+
+    origin_port_id = int(options.iloc[0]["origin_port_id"])
+    destination_port_id = int(options.iloc[0]["dest_port_id"])
+
+    st.markdown("### Optimization preferences")
+
+    weight_col, info_col = st.columns([1, 2])
+
+    with weight_col:
+        distance_weight = st.slider(
+            "Importance of distance",
+            min_value=0.0,
+            max_value=1.0,
+            value=0.5,
+            step=0.05,
+            key="integrated_distance_weight",
+        )
+
+    weather_weight = round(1.0 - distance_weight, 2)
+
+    with info_col:
+        st.metric("Weather importance", f"{weather_weight:.0%}")
+        st.caption(
+            "The two weights always add up to 100%. The optimizer "
+            "uses weather data only where usable coverage exists. "
+            "Routes with unknown weather are not assigned an artificial "
+            "zero-risk score."
+        )
+
+    if st.button(
+        "Optimize available routes",
+        type="primary",
+        key="run_integrated_optimizer",
+    ):
+        try:
+            with st.spinner(
+                "Calculating weather risk and ranking complete routes..."
+            ):
+                result = optimize_route_candidates(
+                    route_catalogue_df=ROUTES,
+                    risk_routes_df=DB_ROUTES,
+                    waypoints_df=DB_WAYPOINTS,
+                    weather_df=DB_WEATHER,
+                    origin_port_id=origin_port_id,
+                    destination_port_id=destination_port_id,
+                    distance_weight=float(distance_weight),
+                    weather_weight=float(weather_weight),
+                    project_dir=BASE_DIR,
+                )
+
+            st.session_state["integrated_optimizer_result"] = {
+                "origin_port_id": origin_port_id,
+                "destination_port_id": destination_port_id,
+                "origin": origin,
+                "destination": destination,
+                "result": result,
+            }
+            st.session_state.pop("integrated_optimizer_error", None)
+
+        except (RouteOptimizerError, ValueError, KeyError, TypeError) as error:
+            st.session_state["integrated_optimizer_error"] = str(error)
+            st.session_state.pop("integrated_optimizer_result", None)
+
+        except Exception as error:
+            st.session_state["integrated_optimizer_error"] = (
+                f"Unexpected optimizer error: {error}"
+            )
+            st.session_state.pop("integrated_optimizer_result", None)
+
+    optimizer_error = st.session_state.get("integrated_optimizer_error")
+    if optimizer_error:
+        st.error(f"Optimizer could not complete: {optimizer_error}")
+        return
+
+    saved = st.session_state.get("integrated_optimizer_result")
+
+    if not saved:
+        st.info(
+            "Choose a supplier and destination, set the optimization "
+            "weights, then select **Optimize available routes**."
+        )
+        st.markdown("#### Available route alternatives")
+        preview = options[
+            ["route_id", "route_type", "distance_km", "name"]
+        ].rename(
+            columns={
+                "route_id": "Route ID",
+                "route_type": "Route type",
+                "distance_km": "Distance (km)",
+                "name": "Route",
+            }
+        )
+        st.dataframe(preview, use_container_width=True, hide_index=True)
+        return
+
+    # Do not display a previous result after the user changes the port pair.
+    if (
+        saved["origin_port_id"] != origin_port_id
+        or saved["destination_port_id"] != destination_port_id
+    ):
+        st.info("Run the optimizer for the newly selected port pair.")
+        return
+
+    result = saved["result"]
+    ranked_routes = result.get("routes", [])
+
+    if not ranked_routes:
+        st.warning("The optimizer found no valid complete route candidates.")
+        return
+
+    st.markdown("### C++ optimizer results")
+
+    mode = result.get("ranking_mode", "unknown")
+    if mode == "distance_and_weather":
+        st.success(
+            "Ranking mode: distance + available weather risk. "
+            "Routes without weather coverage are shown as unranked."
+        )
+    elif mode == "distance_only":
+        st.warning(
+            "No candidate has usable weather coverage. The optimizer "
+            "has fallen back to distance-only ranking."
+        )
+    else:
+        st.info(f"Ranking mode: {mode}")
+
+    # Economic assumptions are kept separate from the weather-risk index.
+    st.markdown("### Landed-cost assumptions")
+    econ_cols = st.columns(3)
+
+    with econ_cols[0]:
+        barrels = st.number_input(
+            "Shipment volume (barrels)",
+            min_value=1,
+            value=100000,
+            step=10000,
+            key="integrated_barrels",
+        )
+        crude_price = st.number_input(
+            "Crude price (USD/barrel)",
+            min_value=0.0,
+            value=75.0,
+            step=1.0,
+            key="integrated_crude_price",
+        )
+
+    with econ_cols[1]:
+        freight_rate = st.number_input(
+            "Freight (USD/barrel-km)",
+            min_value=0.0,
+            value=0.001,
+            step=0.0001,
+            format="%.4f",
+            key="integrated_freight_rate",
+        )
+        insurance_rate = st.number_input(
+            "Insurance rate (%)",
+            min_value=0.0,
+            value=0.15,
+            step=0.01,
+            key="integrated_insurance_rate",
+        )
+
+    with econ_cols[2]:
+        other_charge = st.number_input(
+            "Other charges (USD/barrel)",
+            min_value=0.0,
+            value=0.50,
+            step=0.10,
+            key="integrated_other_charge",
+        )
+        delay_hours = st.number_input(
+            "Assumed delay (hours)",
+            min_value=0.0,
+            value=0.0,
+            step=4.0,
+            key="integrated_delay_hours",
+        )
+
+    daily_delay_cost = st.number_input(
+        "Daily delay cost (USD)",
+        min_value=0.0,
+        value=50000.0,
+        step=5000.0,
+        key="integrated_daily_delay_cost",
+    )
+
+    economics_by_id = {}
+    economics_errors = {}
+
+    for route_result in ranked_routes:
+        route_id = int(route_result["route_id"])
+        try:
+            economics_by_id[route_id] = evaluate_route_economics(
+                route=route_result,
+                barrels=float(barrels),
+                crude_price_per_barrel=float(crude_price),
+                freight_rate_per_barrel_km=float(freight_rate),
+                insurance_rate_percent=float(insurance_rate),
+                other_charge_per_barrel=float(other_charge),
+                delay_hours=float(delay_hours),
+                daily_delay_cost=float(daily_delay_cost),
+            )
+        except (ValueError, KeyError, TypeError) as error:
+            economics_errors[route_id] = str(error)
+
+    table_rows = []
+    displayed_rank = 0
+    for route_result in ranked_routes:
+        route_id = int(route_result["route_id"])
+        if route_result.get("optimizer_score") is not None:
+            displayed_rank += 1
+            rank_label = displayed_rank
+        else:
+            rank_label = "—"
+        economics = economics_by_id.get(route_id, {})
+        score = route_result.get("optimizer_score")
+        weather_score = route_result.get("weather_score")
+        coverage = route_result.get("weather_coverage_pct")
+
+        table_rows.append({
+            "Rank": rank_label,
+            "Route ID": route_id,
+            "Route": route_result.get("name", f"Route {route_id}"),
+            "Type": str(route_result.get("route_type", "")).title(),
+            "Distance (km)": route_result.get("distance_km"),
+            "Weather index": (
+                f"{float(weather_score):.2f}/100"
+                if weather_score is not None else "Unknown"
+            ),
+            "Weather coverage": (
+                f"{float(coverage):.1f}%"
+                if coverage is not None else "Unknown"
+            ),
+            "Weather status": route_result.get("weather_status", "UNKNOWN"),
+            "Optimizer score": (
+                f"{float(score):.2f}/100"
+                if score is not None else "Not ranked"
+            ),
+            "Landed cost (USD)": economics.get("landed_total"),
+            "Cost/barrel (USD)": economics.get("landed_per_barrel"),
+        })
+
+    comparison_df = pd.DataFrame(table_rows)
+
+    st.dataframe(
+        comparison_df,
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Distance (km)": st.column_config.NumberColumn(format="%.1f"),
+            "Landed cost (USD)": st.column_config.NumberColumn(format="$%.2f"),
+            "Cost/barrel (USD)": st.column_config.NumberColumn(format="$%.4f"),
+        },
+    )
+
+    if economics_errors:
+        with st.expander("Economic calculation warnings"):
+            for route_id, message in economics_errors.items():
+                st.warning(f"Route {route_id}: {message}")
+
+    st.caption(
+        "Optimizer score is a comparative ranking score, not a probability. "
+        "Weather index is 0–100 and is not converted into expected incident "
+        "cost. Landed costs use the assumptions entered above and do not "
+        "include a calibrated weather-disruption premium."
+    )
+
+    st.markdown("### Inspect a route")
+
+    route_ids = [int(item["route_id"]) for item in ranked_routes]
+    route_labels = {
+        int(item["route_id"]): (
+            f'{str(item.get("route_type", "")).title()} — '
+            f'{float(item["distance_km"]):,.1f} km '
+            f'(ID {int(item["route_id"])})'
+        )
+        for item in ranked_routes
+    }
+
+    default_route_id = route_ids[0]
+    selected_route_id = st.selectbox(
+        "Route to display on map",
+        route_ids,
+        index=route_ids.index(default_route_id),
+        format_func=lambda value: route_labels[value],
+        key=f"integrated_selected_route_{origin_port_id}_{destination_port_id}",
+    )
+
+    selected_route = options[
+        options["route_id"] == selected_route_id
+    ]
+
+    if selected_route.empty:
+        st.error("Selected route is not present in the route catalogue.")
+        return
+
+    selected_route = selected_route.iloc[0]
+
+    origin_match = PORTS[
+        PORTS["port_id"] == int(selected_route["origin_port_id"])
+    ]
+    destination_match = PORTS[
+        PORTS["port_id"] == int(selected_route["dest_port_id"])
+    ]
+
+    if origin_match.empty or destination_match.empty:
+        st.error("Port coordinates are unavailable for the selected route.")
+        return
+
+    selected_economics = economics_by_id.get(selected_route_id, {})
+    selected_optimizer_result = next(
+        item for item in ranked_routes
+        if int(item["route_id"]) == selected_route_id
+    )
+    selected_score = selected_optimizer_result.get("optimizer_score")
+    selected_coverage = selected_optimizer_result.get("weather_coverage_pct")
+
+    summary_cols = st.columns(4)
+
+    summary_cols[0].metric(
+        "Route distance",
+        f'{float(selected_route["distance_km"]):,.1f} km',
+    )
+    summary_cols[1].metric(
+        "Optimizer score",
+        f"{float(selected_score):.2f}/100" if selected_score is not None else "Not ranked",
+    )
+    summary_cols[2].metric(
+        "Weather coverage",
+        f"{float(selected_coverage):.1f}%" if selected_coverage is not None else "Unknown",
+    )
+    summary_cols[3].metric(
+        "Estimated landed cost",
+        (
+            f'${selected_economics["landed_total"]:,.2f}'
+            if selected_economics else "Unavailable"
+        ),
+    )
+
+    st.subheader("Selected route map")
+    build_route_map(
+        selected_route,
+        origin_match.iloc[0],
+        destination_match.iloc[0],
+    )
+
+    render_route_risk(selected_route_id)
+
+    st.caption(
+        "The map uses the actual ordered waypoint geometry supplied for "
+        "the selected complete route. It does not draw an artificial "
+        "straight line between ports."
+    )
+
+    # CUSTOM PDF REPORT BUILDER
+    st.divider()
+    st.subheader("Custom PDF Report")
+    st.caption(
+        "Choose the sections you want. The PDF uses the currently selected "
+        "route and its actual ordered waypoint coordinates."
+    )
+
+    report_sections = [
+        "Project title page and team details",
+        "Selected supplier and destination",
+        "Selected route map (static, accurate map)",
+        "Base vs Cape route comparison",
+        "Optimizer scores and ranking",
+        "Weather coverage and risk analysis",
+        "Economic and landed-cost analysis",
+        "Route waypoint and distance details",
+        "Methodology and assumptions",
+    ]
+
+    chosen_report_sections = st.multiselect(
+        "Sections to include",
+        options=report_sections,
+        default=report_sections,
+        key="integrated_pdf_sections",
+    )
+
+    if st.button(
+        "Generate custom PDF report",
+        type="primary",
+        key="generate_crudecompass_pdf",
+        disabled=not chosen_report_sections,
+    ):
+        try:
+            selected_risk = calculate_selected_route_risk(selected_route_id)
+            selected_waypoints = route_waypoints(selected_route_id).copy()
+
+            report_data = {
+                "project_name": "CrudeCompass",
+                "project_subtitle": "Oil Shipping Route Optimizer & Economic Decision Platform",
+                "team_name": "CrudeCompass",
+                "institution": "IIEST Shibpur",
+                "origin_name": display_port(origin),
+                "destination_name": display_port(destination),
+                "origin_port": origin_match.iloc[0].to_dict(),
+                "destination_port": destination_match.iloc[0].to_dict(),
+                "selected_route": selected_route.to_dict(),
+                "selected_route_id": int(selected_route_id),
+                "selected_optimizer": selected_optimizer_result,
+                "selected_economics": selected_economics,
+                "ranked_routes": ranked_routes,
+                "route_options": options.to_dict(orient="records"),
+                "economics_by_id": economics_by_id,
+                "risk_result": selected_risk,
+                "waypoints": selected_waypoints.to_dict(orient="records"),
+                "distance_weight": float(distance_weight),
+                "weather_weight": float(weather_weight),
+                "ranking_mode": mode,
+                "economic_assumptions": {
+                    "shipment_volume_barrels": float(barrels),
+                    "crude_price_usd_per_barrel": float(crude_price),
+                    "freight_usd_per_barrel_km": float(freight_rate),
+                    "insurance_rate_percent": float(insurance_rate),
+                    "other_charges_usd_per_barrel": float(other_charge),
+                    "assumed_delay_hours": float(delay_hours),
+                    "daily_delay_cost_usd": float(daily_delay_cost),
+                },
+            }
+
+            pdf_bytes = build_crudecompass_pdf(
+                report_data,
+                chosen_report_sections,
+            )
+
+            st.download_button(
+                "Download CrudeCompass PDF",
+                data=pdf_bytes,
+                file_name=(
+                    f"CrudeCompass_{str(origin).replace(' ', '_')}_"
+                    f"{str(destination).replace(' ', '_')}_"
+                    f"Route_{int(selected_route_id)}.pdf"
+                ),
+                mime="application/pdf",
+                key="download_crudecompass_pdf",
+            )
+            st.success("Your custom PDF report is ready.")
+        except Exception as error:
+            st.error(f"Could not generate the PDF report: {error}")
+
+
 # ============================================================
 # HEADER
 # ============================================================
@@ -1658,6 +2165,7 @@ with st.sidebar:
         [
             "Route Dashboard",
             "Economic Decision Simulator",
+            "Integrated Route Optimizer",
         ],
     )
 
@@ -1917,6 +2425,10 @@ if page == "Route Dashboard":
 elif page == "Economic Decision Simulator":
 
     render_economic_simulator()
+
+elif page == "Integrated Route Optimizer":
+
+    render_integrated_optimizer()
 
 
 # ============================================================
