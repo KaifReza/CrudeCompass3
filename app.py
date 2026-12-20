@@ -43,6 +43,8 @@ WEATHER_TIMESTAMP_FILE = BASE_DIR / "weather_last_success.txt"
 WEATHER_STATUS_FILE = BASE_DIR / "weather_refresh_status.txt"
 
 WEATHER_REFRESH_INTERVAL = timedelta(hours=3)
+WEATHER_RETRY_INTERVAL = timedelta(minutes=30)
+WEATHER_ATTEMPT_FILE = BASE_DIR / "weather_last_attempt.txt"
 
 # Track the background weather updater across Streamlit reruns
 _weather_thread = None
@@ -236,6 +238,7 @@ def release_weather_lock(lock_file):
 
 
 
+
 def refresh_weather_if_needed():
     global _weather_thread
 
@@ -252,6 +255,9 @@ def refresh_weather_if_needed():
                 acquire_weather_lock(lock_file)
 
                 try:
+                    now = datetime.now(timezone.utc)
+
+                    # Check the last successful update.
                     last_success = None
 
                     if WEATHER_TIMESTAMP_FILE.exists():
@@ -264,30 +270,52 @@ def refresh_weather_if_needed():
                         except (ValueError, OSError):
                             last_success = None
 
-                    now = datetime.now(timezone.utc)
+                    if last_success is not None:
+                        if last_success.tzinfo is None:
+                            last_success = last_success.replace(
+                                tzinfo=timezone.utc
+                            )
 
-                    if (
-                        last_success is not None
-                        and last_success.tzinfo is None
-                    ):
-                        last_success = last_success.replace(
-                            tzinfo=timezone.utc
-                        )
+                        if now - last_success < WEATHER_REFRESH_INTERVAL:
+                            WEATHER_STATUS_FILE.write_text(
+                                "success:recent-cache",
+                                encoding="utf-8",
+                            )
+                            return
 
-                    # Do not update again if the last update
-                    # was successful within the previous 3 hours.
-                    if (
-                        last_success is not None
-                        and now - last_success < WEATHER_REFRESH_INTERVAL
-                    ):
-                        WEATHER_STATUS_FILE.write_text(
-                            "success:recent-cache",
-                            encoding="utf-8",
-                        )
-                        return
+                    # Check the last attempt to avoid repeated failures.
+                    last_attempt = None
+
+                    if WEATHER_ATTEMPT_FILE.exists():
+                        try:
+                            last_attempt = datetime.fromisoformat(
+                                WEATHER_ATTEMPT_FILE.read_text(
+                                    encoding="utf-8"
+                                ).strip()
+                            )
+                        except (ValueError, OSError):
+                            last_attempt = None
+
+                    if last_attempt is not None:
+                        if last_attempt.tzinfo is None:
+                            last_attempt = last_attempt.replace(
+                                tzinfo=timezone.utc
+                            )
+
+                        if now - last_attempt < WEATHER_RETRY_INTERVAL:
+                            WEATHER_STATUS_FILE.write_text(
+                                "error:recent-attempt-cooldown",
+                                encoding="utf-8",
+                            )
+                            return
 
                     WEATHER_STATUS_FILE.write_text(
                         "running",
+                        encoding="utf-8",
+                    )
+
+                    WEATHER_ATTEMPT_FILE.write_text(
+                        datetime.now(timezone.utc).isoformat(),
                         encoding="utf-8",
                     )
 
@@ -391,8 +419,6 @@ def refresh_weather_if_needed():
         st.caption(
             "Weather refresh starts automatically in the background."
         )
-
-
 
 # ============================================================
 # LOAD ROUTE CSV FILES

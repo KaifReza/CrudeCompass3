@@ -117,65 +117,65 @@ def parse_api_datetime(value):
 
 
 def request_weather_data(session, url, params):
-    """Send an API request with retry handling and response timing."""
+    """Send an API request with controlled retry handling."""
 
     api_name = "Marine API" if "marine-api" in url else "Forecast API"
     start_time = time.perf_counter()
 
-    max_retries = 4
+    max_retries = 2
 
     try:
         for attempt in range(max_retries + 1):
-            try:
-                response = session.get(
-                    url,
-                    params=params,
-                    timeout=(10, 60)
+
+            response = session.get(
+                url,
+                params=params,
+                timeout=(10, 60)
+            )
+
+            if response.status_code == 429:
+
+                if attempt == max_retries:
+                    response.raise_for_status()
+
+                retry_after = response.headers.get("Retry-After")
+
+                try:
+                    wait_time = (
+                        float(retry_after)
+                        if retry_after
+                        else 30 * (2 ** attempt)
+                    )
+                except (ValueError, TypeError):
+                    wait_time = 30 * (2 ** attempt)
+
+                wait_time = min(max(wait_time, 1), 120)
+
+                print(
+                    f"    {api_name}: Rate limited (429). "
+                    f"Retrying in {wait_time:.0f} seconds "
+                    f"(attempt {attempt + 1}/{max_retries})..."
                 )
 
-                if response.status_code == 429:
-                    if attempt == max_retries:
-                        response.raise_for_status()
+                time.sleep(wait_time)
+                continue
 
-                    retry_after = response.headers.get("Retry-After")
+            response.raise_for_status()
 
-                    if retry_after:
-                        try:
-                            wait_time = float(retry_after)
-                        except ValueError:
-                            wait_time = 30 * (2 ** attempt)
-                    else:
-                        wait_time = 30 * (2 ** attempt)
+            data = response.json()
 
-                    wait_time = min(wait_time, 120)
+            if isinstance(data, dict) and data.get("error"):
+                raise RuntimeError(
+                    f"Open-Meteo API error: {data.get('reason', data)}"
+                )
 
-                    print(
-                        f"    {api_name}: Rate limited (429). "
-                        f"Retrying in {wait_time:.0f} seconds "
-                        f"(attempt {attempt + 1}/{max_retries})..."
-                    )
+            return data
 
-                    time.sleep(wait_time)
-                    continue
-
-                response.raise_for_status()
-
-                data = response.json()
-
-                if isinstance(data, dict) and data.get("error"):
-                    raise RuntimeError(
-                        f"Open-Meteo API error: {data.get('reason', data)}"
-                    )
-
-                return data
-
-            except requests.exceptions.RequestException:
-                raise
+        raise RuntimeError(f"{api_name}: All retries exhausted.")
 
     finally:
         elapsed = time.perf_counter() - start_time
         print(f"    {api_name} response time: {elapsed:.2f} seconds")
-
 
 
 def normalize_api_response(data):
@@ -202,7 +202,8 @@ def fetch_weather(
     max_speed=MAX_SPEED_KMPH,
     min_speed=MIN_SPEED_KMPH,
     current_time=None,
-    batch_size=DEFAULT_BATCH_SIZE
+    batch_size=DEFAULT_BATCH_SIZE,
+    on_batch=None
 ):
     """
     Fetch marine weather and visibility for route waypoints.
@@ -362,6 +363,8 @@ def fetch_weather(
             # C. Process weather for each waypoint
             # ------------------------------------------------------------------
 
+            batch_results = []
+
             for idx, (
                 point_id,
                 _,
@@ -478,9 +481,23 @@ def fetch_weather(
                         "visibility_m": visibility
                     })
 
+                batch_results.append(
+                    (point_id, records)
+                )
+
                 weather_results.append(
                     (point_id, records)
                 )
+
+            # Save this completed batch immediately.
+            if on_batch is not None:
+                on_batch(batch_results)
+
+            # Brief pause before requesting the next batch.
+            if batch_number < (
+                (len(valid_waypoints) + batch_size - 1) // batch_size
+            ):
+                time.sleep(3)
 
     return weather_results
 
@@ -489,33 +506,15 @@ def fetch_weather(
 # 6. SAVE WEATHER TO SQLITE
 # ==============================================================================
 
-def save_weather_to_database(
-    route_id,
-    db_path="sample.db",
-    max_speed=MAX_SPEED_KMPH,
-    min_speed=MIN_SPEED_KMPH,
-    current_time=None,
-    batch_size=DEFAULT_BATCH_SIZE
+def save_weather_batch_to_database(
+    batch_results,
+    db_path="sample.db"
 ):
-    """
-    Fetch weather and refresh matching waypoint/timestamp records.
-
-    Existing records are replaced only when new valid observations
-    are successfully received.
-    """
-
-    weather_results = fetch_weather(
-        route_id=route_id,
-        db_path=db_path,
-        max_speed=max_speed,
-        min_speed=min_speed,
-        current_time=current_time,
-        batch_size=batch_size
-    )
+    """Save one successfully fetched batch atomically."""
 
     rows_to_write = {}
 
-    for point_id, records in weather_results:
+    for point_id, records in batch_results:
 
         for record in records:
 
@@ -537,23 +536,13 @@ def save_weather_to_database(
             rows_to_write[(point_id, timestamp)] = row
 
     if not rows_to_write:
-
-        print(
-            f"Route {route_id}: No new weather records returned. "
-            "Existing database records were preserved."
-        )
-
         return 0
 
     rows = list(rows_to_write.values())
     db_start_time = time.perf_counter()
 
-    with sqlite3.connect(
-        db_path,
-        timeout=60
-    ) as conn:
+    with sqlite3.connect(db_path, timeout=60) as conn:
 
-        # Replace matching observations atomically.
         with conn:
 
             conn.executemany(
@@ -561,10 +550,7 @@ def save_weather_to_database(
                 DELETE FROM waypoint_weather
                 WHERE point_id = ? AND timestamp = ?
                 """,
-                [
-                    (row[0], row[1])
-                    for row in rows
-                ]
+                [(row[0], row[1]) for row in rows]
             )
 
             conn.executemany(
@@ -584,16 +570,60 @@ def save_weather_to_database(
             )
 
     print(
-        f"Route {route_id}: Successfully saved "
-        f"{len(rows)} weather records."
+        f"    Saved {len(rows)} observations from this batch. "
+        f"Database time: {time.perf_counter() - db_start_time:.2f}s"
     )
 
-    print(
-        f"Route {route_id}: Database save time: "
-        f"{time.perf_counter() - db_start_time:.2f} seconds"
-    )
- 
     return len(rows)
+
+
+def save_weather_to_database(
+    route_id,
+    db_path="sample.db",
+    max_speed=MAX_SPEED_KMPH,
+    min_speed=MIN_SPEED_KMPH,
+    current_time=None,
+    batch_size=DEFAULT_BATCH_SIZE
+):
+    """
+    Fetch weather and save each successful batch immediately.
+
+    Previously saved batches remain in the database if a later
+    batch fails.
+    """
+
+    total_saved = 0
+
+    def save_batch(batch_results):
+        nonlocal total_saved
+
+        total_saved += save_weather_batch_to_database(
+            batch_results=batch_results,
+            db_path=db_path
+        )
+
+    fetch_weather(
+        route_id=route_id,
+        db_path=db_path,
+        max_speed=max_speed,
+        min_speed=min_speed,
+        current_time=current_time,
+        batch_size=batch_size,
+        on_batch=save_batch
+    )
+
+    if total_saved == 0:
+
+        print(
+            f"Route {route_id}: No new weather records returned. "
+            "Existing database records were preserved."
+        )
+
+    print(
+        f"Route {route_id}: Total records saved: {total_saved}"
+    )
+
+    return total_saved
 
 
 # ==============================================================================

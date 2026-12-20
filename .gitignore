@@ -10,9 +10,37 @@ venv/
 .env
 .streamlit/secrets.toml
 
-# Database files
+# Database files and local backups
 *.db
 
-# Compiled C++ files
+# Compiled C++ executables
 graph.exe
 graph
+route_optimizer.exe
+route_optimizer
+
+# Temporary app backups and diagnostics
+app_backup.py
+app_before_weather_fix.py
+app_demo.py
+app_changes.txt
+app_full.txt
+README.txt
+check_*.py
+inspect_*.py
+test_*.py
+diagnose_waypoint_risk.py
+repair_db.py
+verify_weather.py
+stat_weather_data_before_weather_fix.py
+waypoint_risk_diagnostic.csv
+
+# Temporary weather updater files
+weather_integration_backup/
+weather_last_attempt.txt
+weather_refresh_status.txt
+weather_last_success.txt
+weather_update.lock
+# Additional temporary files
+dashboard_preview.py
+integration_sources.txt
